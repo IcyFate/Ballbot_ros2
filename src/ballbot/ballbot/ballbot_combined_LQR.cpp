@@ -249,7 +249,7 @@ constexpr std::array<std::array<int, 4>, 4> QUADRATURE_DELTA{{
   {{0, -1, 1, 0}}
 }};
 
-constexpr int PPR = 1920;
+constexpr int PPR = 1440;
 constexpr double WHEEL_DIAMETER = 0.085;
 
 constexpr unsigned GLITCH_US = 150;
@@ -389,7 +389,7 @@ constexpr double POS_SIGN_Y = -1.0;
 constexpr double VEL_SIGN_X = -1.0;
 constexpr double VEL_SIGN_Y = -1.0;
 
-constexpr double MIN_COMMAND_RAD = 2.2;
+constexpr double MIN_COMMAND_RAD = 0.0;
 constexpr double MAX_W_RAD = 35.0;
 
 constexpr double R_BALL = 0.125;
