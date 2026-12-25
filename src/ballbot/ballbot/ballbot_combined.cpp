@@ -237,8 +237,18 @@ namespace encoder_odom
 constexpr int ENCODER_PIN_1A = 24;
 constexpr int ENCODER_PIN_2A = 25;
 constexpr int ENCODER_PIN_3A = 23;
+constexpr int ENCODER_PIN_1B = 14;
+constexpr int ENCODER_PIN_2B = 15;
+constexpr int ENCODER_PIN_3B = 18;
 
-constexpr int PPR = 480;
+constexpr std::array<std::array<int, 4>, 4> QUADRATURE_DELTA{{
+  {{0, 1, -1, 0}},
+  {{-1, 0, 0, 1}},
+  {{1, 0, 0, -1}},
+  {{0, -1, 1, 0}}
+}};
+
+constexpr int PPR = 1920;
 constexpr double WHEEL_DIAMETER = 0.085;
 
 constexpr unsigned GLITCH_US = 150;
@@ -589,14 +599,15 @@ private:
   {
     BallbotCombinedNode * node{nullptr};
     size_t motor_idx{0};
+    bool channel_a{false};
   };
 
   static void encoder_callback_static(
-    int, unsigned, unsigned, uint32_t tick, void * userdata)
+    int, unsigned level, unsigned, uint32_t tick, void * userdata)
   {
     auto * context = static_cast<EncoderCallbackContext *>(userdata);
     if (context != nullptr && context->node != nullptr) {
-      context->node->encoder_callback(context->motor_idx, tick);
+      context->node->encoder_callback(context->motor_idx, context->channel_a, level, tick);
     }
   }
 
@@ -605,17 +616,27 @@ private:
     const auto now = std::chrono::steady_clock::now();
     encoder_last_edge_time_.fill(now);
 
-    for (int pin : encoder_pins_) {
-      set_mode(pi_, pin, PI_INPUT);
-      set_pull_up_down(pi_, pin, PI_PUD_UP);
-      set_glitch_filter(pi_, pin, encoder_odom::GLITCH_US);
-    }
+    for (size_t i = 0; i < wheel_velocity::WHEEL_COUNT; ++i) {
+      set_mode(pi_, encoder_pins_a_[i], PI_INPUT);
+      set_mode(pi_, encoder_pins_b_[i], PI_INPUT);
+      set_pull_up_down(pi_, encoder_pins_a_[i], PI_PUD_UP);
+      set_pull_up_down(pi_, encoder_pins_b_[i], PI_PUD_UP);
+      set_glitch_filter(pi_, encoder_pins_a_[i], encoder_odom::GLITCH_US);
+      set_glitch_filter(pi_, encoder_pins_b_[i], encoder_odom::GLITCH_US);
+      const int a = gpio_read(pi_, encoder_pins_a_[i]) ? 1 : 0;
+      const int b = gpio_read(pi_, encoder_pins_b_[i]) ? 1 : 0;
+      encoder_ab_state_[i] = (a << 1) | b;
 
-    for (size_t i = 0; i < encoder_callbacks_.size(); ++i) {
-      encoder_callback_contexts_[i] = EncoderCallbackContext{this, i};
-      encoder_callbacks_[i] = callback_ex(
-        pi_, encoder_pins_[i], FALLING_EDGE, &BallbotCombinedNode::encoder_callback_static,
-        &encoder_callback_contexts_[i]);
+      encoder_callback_contexts_[i * 2] = EncoderCallbackContext{this, i, true};
+      encoder_callback_contexts_[i * 2 + 1] = EncoderCallbackContext{this, i, false};
+      encoder_callbacks_[i * 2] = callback_ex(
+        pi_, encoder_pins_a_[i], EITHER_EDGE,
+        &BallbotCombinedNode::encoder_callback_static,
+        &encoder_callback_contexts_[i * 2]);
+      encoder_callbacks_[i * 2 + 1] = callback_ex(
+        pi_, encoder_pins_b_[i], EITHER_EDGE,
+        &BallbotCombinedNode::encoder_callback_static,
+        &encoder_callback_contexts_[i * 2 + 1]);
     }
   }
 
@@ -705,15 +726,29 @@ private:
     }
   }
 
-  void encoder_callback(size_t motor_idx, uint32_t tick)
+  void encoder_callback(size_t motor_idx, bool channel_a, unsigned level, uint32_t tick)
   {
     std::lock_guard<std::mutex> guard(encoder_lock_);
-    const int dir_i = encoder_direction_[motor_idx];
-    if (dir_i == 0) {
+    if (level > 1) {
       return;
     }
 
-    encoder_position_ticks_[motor_idx] += dir_i;
+    const int old_state = encoder_ab_state_[motor_idx];
+    const int new_state = channel_a ?
+      ((static_cast<int>(level) << 1) | (old_state & 1)) :
+      ((old_state & 2) | static_cast<int>(level));
+    if (new_state == old_state) {
+      return;
+    }
+
+    encoder_ab_state_[motor_idx] = new_state;
+    const int step = encoder_odom::QUADRATURE_DELTA[old_state][new_state];
+    if (step == 0) {
+      encoder_illegal_transitions_[motor_idx]++;
+      return;
+    }
+
+    encoder_position_ticks_[motor_idx] += step;
     encoder_last_edge_time_[motor_idx] = std::chrono::steady_clock::now();
 
     if (!encoder_last_edge_tick_valid_[motor_idx]) {
@@ -1207,15 +1242,21 @@ private:
   std::array<double, 8> imu_state_{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
   std_msgs::msg::Float64MultiArray imu_msg_;
 
-  std::array<unsigned, 3> encoder_pins_{
+  std::array<unsigned, 3> encoder_pins_a_{
     encoder_odom::ENCODER_PIN_1A,
     encoder_odom::ENCODER_PIN_2A,
     encoder_odom::ENCODER_PIN_3A};
-  std::array<int, 3> encoder_callbacks_{{-1, -1, -1}};
-  std::array<EncoderCallbackContext, 3> encoder_callback_contexts_{};
+  std::array<unsigned, 3> encoder_pins_b_{
+    encoder_odom::ENCODER_PIN_1B,
+    encoder_odom::ENCODER_PIN_2B,
+    encoder_odom::ENCODER_PIN_3B};
+  std::array<int, 6> encoder_callbacks_{{-1, -1, -1, -1, -1, -1}};
+  std::array<EncoderCallbackContext, 6> encoder_callback_contexts_{};
 
   std::mutex encoder_lock_;
   std::array<int, 3> encoder_direction_{{0, 0, 0}};
+  std::array<int, 3> encoder_ab_state_{{0, 0, 0}};
+  std::array<uint64_t, 3> encoder_illegal_transitions_{{0, 0, 0}};
   std::array<int64_t, 3> encoder_position_ticks_{{0, 0, 0}};
   std::array<uint32_t, 3> encoder_last_edge_tick_us_{{0, 0, 0}};
   std::array<bool, 3> encoder_last_edge_tick_valid_{{false, false, false}};
