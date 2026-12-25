@@ -756,7 +756,7 @@ private:
 
     const double omega =
       encoder_odom::TWO_PI / (encoder_ticks_per_rev_ * encoder_period_ema_[motor_idx]);
-    encoder_omega_filtered_[motor_idx] = dir_i * omega;
+    encoder_omega_filtered_[motor_idx] = step * omega;
   }
 
   void encoder_publish_state()
