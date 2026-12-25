@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""Read-only quadrature diagnostic for the three ballbot wheel encoders.
+"""Read-only quadrature diagnostic for the three ballbot wheel encoders."""
 
-Run with the wheels safely lifted. This program never drives the motors.
-"""
-
+import threading
 import time
 
 import pigpio
@@ -16,8 +14,7 @@ ENCODERS = (
     ("silnik 3", 23, 18),
 )
 
-# Gray-code transitions. Positive/negative are relative directions; establish
-# which one is physical forward by manually turning each wheel.
+# State bits are A*2 + B. Sign is relative; determine physical forward by test.
 TRANSITION = {
     (0, 1): 1, (1, 3): 1, (3, 2): 1, (2, 0): 1,
     (1, 0): -1, (3, 1): -1, (2, 3): -1, (0, 2): -1,
@@ -30,46 +27,54 @@ class EncoderCheck:
         self.name = name
         self.pin_a = pin_a
         self.pin_b = pin_b
-        self.state = self.read_state()
+        self.state = (pi.read(pin_a) << 1) | pi.read(pin_b)
         self.count = 0
         self.forward = 0
         self.reverse = 0
         self.illegal = 0
+        self.lock = threading.Lock()
         self.last_report = time.monotonic()
+        # Pass the changed GPIO and its sampled level into the decoder. Do not
+        # reread both GPIOs in the callback; doing that can invent 2-bit jumps.
         self.cbs = [
             pi.callback(pin_a, pigpio.EITHER_EDGE, self.edge),
             pi.callback(pin_b, pigpio.EITHER_EDGE, self.edge),
         ]
 
-    def read_state(self):
-        return (self.pi.read(self.pin_a) << 1) | self.pi.read(self.pin_b)
-
-    def edge(self, _gpio, _level, _tick):
-        new = self.read_state()
-        old = self.state
-        self.state = new
-        if new == old:
+    def edge(self, gpio, level, _tick):
+        if level not in (0, 1):
             return
-        step = TRANSITION.get((old, new))
-        if step is None:
-            self.illegal += 1
-            return
-        self.count += step
-        if step > 0:
-            self.forward += 1
-        else:
-            self.reverse += 1
+        with self.lock:
+            old = self.state
+            if gpio == self.pin_a:
+                new = (level << 1) | (old & 1)
+            else:
+                new = (old & 2) | level
+            if new == old:
+                return
+            self.state = new
+            step = TRANSITION.get((old, new))
+            if step is None:
+                self.illegal += 1
+            elif step > 0:
+                self.count += 1
+                self.forward += 1
+            else:
+                self.count -= 1
+                self.reverse += 1
 
     def report(self):
         now = time.monotonic()
-        dt = now - self.last_report
-        self.last_report = now
-        print(
-            f"{self.name} A=GPIO{self.pin_a} B=GPIO{self.pin_b} "
-            f"stan={self.state:02b} delta={self.count:+d} "
-            f"(+{self.forward}/-{self.reverse}) "
-            f"nielegalne={self.illegal} [{dt:.1f}s]"
-        )
+        with self.lock:
+            dt = now - self.last_report
+            self.last_report = now
+            print(
+                f"{self.name} A=GPIO{self.pin_a} B=GPIO{self.pin_b} "
+                f"stan={self.state:02b} delta={self.count:+d} "
+                f"(+{self.forward}/-{self.reverse}) "
+                f"nielegalne={self.illegal} [{dt:.1f}s]",
+                flush=True,
+            )
 
     def close(self):
         for cb in self.cbs:
