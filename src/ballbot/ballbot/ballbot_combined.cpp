@@ -248,7 +248,7 @@ constexpr std::array<std::array<int, 4>, 4> QUADRATURE_DELTA{{
   {{0, -1, 1, 0}}
 }};
 
-constexpr int PPR = 1920;
+constexpr int PPR = 1440;
 constexpr double WHEEL_DIAMETER = 0.085;
 
 constexpr unsigned GLITCH_US = 150;
@@ -383,7 +383,7 @@ constexpr double KD_STEP = 0.2;
 
 constexpr double I_LIMIT = 1.0;
 
-constexpr double MIN_COMMAND_RAD = 2.2;
+constexpr double MIN_COMMAND_RAD = 0.0;
 constexpr double MAX_W_RAD = 35.0;
 
 constexpr double PI_VALUE = 3.14159265358979323846;
