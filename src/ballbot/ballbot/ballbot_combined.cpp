@@ -49,7 +49,7 @@ constexpr double PI_VALUE = 3.14159265358979323846;
 constexpr double GYRO_LSB_TO_RAD_S = 0.00875 * PI_VALUE / 180.0;
 constexpr double ACC_LSB_TO_MS2 = 0.244e-3 * 9.80665;
 
-constexpr double ROLL_OFFSET = 0.006;
+constexpr double ROLL_OFFSET = 0.042;
 constexpr double PITCH_OFFSET = -0.025;
 
 constexpr double PI = PI_VALUE;
@@ -376,7 +376,7 @@ namespace balance_pid
 constexpr double r_k = 0.0425;
 
 constexpr double KP = 20.0;
-constexpr double KI = 45;
+constexpr double KI = 0.0;
 constexpr double KD = 1.6;
 
 constexpr double KP_STEP = 1.0;
