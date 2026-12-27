@@ -392,9 +392,9 @@ constexpr double PI_VALUE = 3.14159265358979323846;
 constexpr double SQRT3_2 = 0.86602540378;
 
 constexpr double ANGLE_DEADBAND = 0.0;
-constexpr double STATION_KP_RAD_PER_M = 0.25;
-constexpr double STATION_KV_RAD_PER_MPS = 0.20;
-constexpr double MAX_STATION_TILT_RAD = 0.03490658503988659;  // 2 degrees
+constexpr double STATION_KP_RAD_PER_M = 0.50;
+constexpr double STATION_KV_RAD_PER_MPS = 0.40;
+constexpr double MAX_STATION_TILT_RAD = 0.06981317007977318;  // 4 degrees
 constexpr double CONTROL_PERIOD_S = 0.004;
 
 class AnglePid
