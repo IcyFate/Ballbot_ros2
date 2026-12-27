@@ -1259,13 +1259,13 @@ private:
 
       // Same wheel ordering/kinematics used by the LQR odometry path.
       const double body_x = -distance[2] +
-        (distance[0] - distance[1]) / (2.0 * encoder_odom::SQRT3_2);
+        (distance[0] - distance[1]) / (2.0 * balance_pid::SQRT3_2);
       const double body_y = -distance[2] -
-        (distance[0] - distance[1]) / (2.0 * encoder_odom::SQRT3_2);
+        (distance[0] - distance[1]) / (2.0 * balance_pid::SQRT3_2);
       const double body_vx = -linear_velocity[2] +
-        (linear_velocity[0] - linear_velocity[1]) / (2.0 * encoder_odom::SQRT3_2);
+        (linear_velocity[0] - linear_velocity[1]) / (2.0 * balance_pid::SQRT3_2);
       const double body_vy = -linear_velocity[2] -
-        (linear_velocity[0] - linear_velocity[1]) / (2.0 * encoder_odom::SQRT3_2);
+        (linear_velocity[0] - linear_velocity[1]) / (2.0 * balance_pid::SQRT3_2);
 
       pid_csv_ << now.nanoseconds() << ',' << dt << ',' << kp << ',' << ki << ',' << kd << ','
         << pitch << ',' << roll << ',' << pitch_rate << ',' << roll_rate << ','
