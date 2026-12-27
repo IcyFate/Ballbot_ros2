@@ -10,6 +10,8 @@
 #include <deque>
 #include <fcntl.h>
 #include <functional>
+#include <fstream>
+#include <cstdlib>
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
 #include <memory>
@@ -550,6 +552,20 @@ public:
       get_logger(),
       "Keys: q/a -> Kp +/-1, w/s -> Ki +/-1, e/d -> Kd +/-0.2, x -> exit");
     pid_print_status();
+
+    const char * home = std::getenv("HOME");
+    pid_csv_path_ = home != nullptr ?
+      std::string(home) + "/ballbot_pid_telemetry.csv" :
+      "/tmp/ballbot_pid_telemetry.csv";
+    pid_csv_.open(pid_csv_path_, std::ios::out | std::ios::trunc);
+    if (pid_csv_.is_open()) {
+      pid_csv_ << "time_s,dt_s,kp,ki,kd,pitch_rad,roll_rad,pitch_rate_rad_s,"
+        "roll_rate_rad_s,cmd_x,cmd_y,vx_cmd,vy_cmd,w1_ref,w2_ref,w3_ref,"
+        "w1_meas,w2_meas,w3_meas,wheel_scale\n";
+      RCLCPP_INFO(get_logger(), "PID telemetry CSV: %s", pid_csv_path_.c_str());
+    } else {
+      RCLCPP_ERROR(get_logger(), "Cannot open PID telemetry CSV: %s", pid_csv_path_.c_str());
+    }
   }
 
   ~BallbotCombinedNode() override
@@ -1207,6 +1223,24 @@ private:
       vel_pub_->publish(pid_msg_);
     }
 
+    if (pid_csv_.is_open()) {
+      std::array<double, wheel_velocity::WHEEL_COUNT> measured{};
+      {
+        std::lock_guard<std::mutex> guard(wheel_lock_);
+        measured = wheel_meas_vel_;
+      }
+      const double time_s = now.nanoseconds() * 1e-9;
+      pid_csv_ << time_s << ',' << dt << ',' << kp << ',' << ki << ',' << kd << ','
+        << pitch << ',' << roll << ',' << pitch_rate << ',' << roll_rate << ','
+        << pid_cmd_vel_x_ << ',' << pid_cmd_vel_y_ << ',' << vx_r << ',' << vy_r << ','
+        << refs[0] << ',' << refs[1] << ',' << refs[2] << ','
+        << measured[0] << ',' << measured[1] << ',' << measured[2] << ','
+        << wheel_scale << '\n';
+      if (++pid_csv_rows_ % 250 == 0) {
+        pid_csv_.flush();
+      }
+    }
+
     pid_log_counter_ += 1;
     if (pid_log_counter_ >= 100) {
       pid_log_counter_ = 0;
@@ -1294,6 +1328,9 @@ private:
   balance_pid::AnglePid pid_y_;
   rclcpp::Time pid_last_time_;
   int pid_log_counter_{0};
+  std::ofstream pid_csv_;
+  std::string pid_csv_path_;
+  uint64_t pid_csv_rows_{0};
   std_msgs::msg::Float64MultiArray pid_msg_;
   std::atomic<bool> keyboard_stop_{false};
   std::thread keyboard_thread_;
