@@ -392,6 +392,9 @@ constexpr double PI_VALUE = 3.14159265358979323846;
 constexpr double SQRT3_2 = 0.86602540378;
 
 constexpr double ANGLE_DEADBAND = 0.0;
+constexpr double STATION_KP_RAD_PER_M = 0.25;
+constexpr double STATION_KV_RAD_PER_MPS = 0.20;
+constexpr double MAX_STATION_TILT_RAD = 0.03490658503988659;  // 2 degrees
 constexpr double CONTROL_PERIOD_S = 0.004;
 
 class AnglePid
@@ -560,8 +563,8 @@ public:
     pid_csv_.open(pid_csv_path_, std::ios::out | std::ios::trunc);
     if (pid_csv_.is_open()) {
       pid_csv_ << "time_ns,dt_s,kp,ki,kd,pitch_rad,roll_rad,pitch_rate_rad_s,"
-        "roll_rate_rad_s,cmd_x,cmd_y,vx_cmd,vy_cmd,w1_ref,w2_ref,w3_ref,"
-        "w1_meas,w2_meas,w3_meas,w1_ticks,w2_ticks,w3_ticks,"
+        "roll_rate_rad_s,theta_ref_x_rad,theta_ref_y_rad,cmd_x,cmd_y,vx_cmd,vy_cmd,"
+        "w1_ref,w2_ref,w3_ref,w1_meas,w2_meas,w3_meas,w1_ticks,w2_ticks,w3_ticks,"
         "w1_illegal,w2_illegal,w3_illegal,body_x_m,body_y_m,body_vx_mps,body_vy_mps,"
         "w1_pwm,w2_pwm,w3_pwm,w1_dir,w2_dir,w3_dir,wheel_scale\n";
       RCLCPP_INFO(get_logger(), "PID telemetry CSV: %s", pid_csv_path_.c_str());
@@ -1167,8 +1170,48 @@ private:
       pitch_rate = imu_state_[3];
     }
 
-    const double theta_x = pid_deadband(pitch, balance_pid::ANGLE_DEADBAND);
-    const double theta_y = pid_deadband(roll, balance_pid::ANGLE_DEADBAND);
+    std::array<double, wheel_velocity::WHEEL_COUNT> measured{};
+    std::array<int64_t, wheel_velocity::WHEEL_COUNT> ticks{};
+    {
+      std::lock_guard<std::mutex> guard(wheel_lock_);
+      measured = wheel_meas_vel_;
+    }
+    {
+      std::lock_guard<std::mutex> guard(encoder_lock_);
+      ticks = encoder_position_ticks_;
+    }
+
+    const double circumference = encoder_odom::PI_VALUE * encoder_odom::WHEEL_DIAMETER;
+    const std::array<double, 3> distance{{
+      ticks[0] / encoder_ticks_per_rev_ * circumference,
+      ticks[1] / encoder_ticks_per_rev_ * circumference,
+      ticks[2] / encoder_ticks_per_rev_ * circumference}};
+    const std::array<double, 3> linear_velocity{{
+      measured[0] * circumference / encoder_odom::TWO_PI,
+      measured[1] * circumference / encoder_odom::TWO_PI,
+      measured[2] * circumference / encoder_odom::TWO_PI}};
+
+    // Use the same wheel ordering and inverse kinematics as the LQR odometry.
+    const double body_x = -distance[2] +
+      (distance[0] - distance[1]) / (2.0 * balance_pid::SQRT3_2);
+    const double body_y = -distance[2] -
+      (distance[0] - distance[1]) / (2.0 * balance_pid::SQRT3_2);
+    const double body_vx = -linear_velocity[2] +
+      (linear_velocity[0] - linear_velocity[1]) / (2.0 * balance_pid::SQRT3_2);
+    const double body_vy = -linear_velocity[2] -
+      (linear_velocity[0] - linear_velocity[1]) / (2.0 * balance_pid::SQRT3_2);
+
+    const double theta_ref_x = std::clamp(
+      -balance_pid::STATION_KP_RAD_PER_M * body_x -
+      balance_pid::STATION_KV_RAD_PER_MPS * body_vx,
+      -balance_pid::MAX_STATION_TILT_RAD, balance_pid::MAX_STATION_TILT_RAD);
+    const double theta_ref_y = std::clamp(
+      -balance_pid::STATION_KP_RAD_PER_M * body_y -
+      balance_pid::STATION_KV_RAD_PER_MPS * body_vy,
+      -balance_pid::MAX_STATION_TILT_RAD, balance_pid::MAX_STATION_TILT_RAD);
+
+    const double theta_x = pid_deadband(pitch - theta_ref_x, balance_pid::ANGLE_DEADBAND);
+    const double theta_y = pid_deadband(roll - theta_ref_y, balance_pid::ANGLE_DEADBAND);
     const double theta_dot_x = pitch_rate;
     const double theta_dot_y = roll_rate;
 
@@ -1229,46 +1272,23 @@ private:
     }
 
     if (pid_csv_.is_open()) {
-      std::array<double, wheel_velocity::WHEEL_COUNT> measured{};
       std::array<int, wheel_velocity::WHEEL_COUNT> pwm{};
       std::array<int, wheel_velocity::WHEEL_COUNT> direction{};
       {
         std::lock_guard<std::mutex> guard(wheel_lock_);
-        measured = wheel_meas_vel_;
         pwm = wheel_pwm_duty_;
         direction = wheel_pwm_direction_;
       }
 
-      std::array<int64_t, wheel_velocity::WHEEL_COUNT> ticks{};
       std::array<uint64_t, wheel_velocity::WHEEL_COUNT> illegal{};
       {
         std::lock_guard<std::mutex> guard(encoder_lock_);
-        ticks = encoder_position_ticks_;
         illegal = encoder_illegal_transitions_;
       }
 
-      const double circumference = encoder_odom::PI_VALUE * encoder_odom::WHEEL_DIAMETER;
-      const std::array<double, 3> distance{{
-        ticks[0] / encoder_ticks_per_rev_ * circumference,
-        ticks[1] / encoder_ticks_per_rev_ * circumference,
-        ticks[2] / encoder_ticks_per_rev_ * circumference}};
-      const std::array<double, 3> linear_velocity{{
-        measured[0] * circumference / encoder_odom::TWO_PI,
-        measured[1] * circumference / encoder_odom::TWO_PI,
-        measured[2] * circumference / encoder_odom::TWO_PI}};
-
-      // Same wheel ordering/kinematics used by the LQR odometry path.
-      const double body_x = -distance[2] +
-        (distance[0] - distance[1]) / (2.0 * balance_pid::SQRT3_2);
-      const double body_y = -distance[2] -
-        (distance[0] - distance[1]) / (2.0 * balance_pid::SQRT3_2);
-      const double body_vx = -linear_velocity[2] +
-        (linear_velocity[0] - linear_velocity[1]) / (2.0 * balance_pid::SQRT3_2);
-      const double body_vy = -linear_velocity[2] -
-        (linear_velocity[0] - linear_velocity[1]) / (2.0 * balance_pid::SQRT3_2);
-
       pid_csv_ << now.nanoseconds() << ',' << dt << ',' << kp << ',' << ki << ',' << kd << ','
         << pitch << ',' << roll << ',' << pitch_rate << ',' << roll_rate << ','
+        << theta_ref_x << ',' << theta_ref_y << ','
         << pid_cmd_vel_x_ << ',' << pid_cmd_vel_y_ << ',' << vx_r << ',' << vy_r << ','
         << refs[0] << ',' << refs[1] << ',' << refs[2] << ','
         << measured[0] << ',' << measured[1] << ',' << measured[2] << ','
