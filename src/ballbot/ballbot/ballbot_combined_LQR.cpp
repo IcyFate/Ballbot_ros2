@@ -570,7 +570,7 @@ private:
   };
 
   static void encoder_callback_static(
-    int, unsigned level, unsigned, uint32_t tick, void * userdata)
+    int, unsigned, unsigned level, uint32_t tick, void * userdata)
   {
     auto * context = static_cast<EncoderCallbackContext *>(userdata);
     if (context != nullptr && context->node != nullptr) {
