@@ -563,7 +563,7 @@ public:
         "roll_rate_rad_s,cmd_x,cmd_y,vx_cmd,vy_cmd,w1_ref,w2_ref,w3_ref,"
         "w1_meas,w2_meas,w3_meas,w1_ticks,w2_ticks,w3_ticks,"
         "w1_illegal,w2_illegal,w3_illegal,body_x_m,body_y_m,body_vx_mps,body_vy_mps,"
-        "w1_pwm,w2_pwm,w3_pwm,w1_dir,w2_dir,w3_dir,wheel_scale\\n";
+        "w1_pwm,w2_pwm,w3_pwm,w1_dir,w2_dir,w3_dir,wheel_scale\n";
       RCLCPP_INFO(get_logger(), "PID telemetry CSV: %s", pid_csv_path_.c_str());
     } else {
       RCLCPP_ERROR(get_logger(), "Cannot open PID telemetry CSV: %s", pid_csv_path_.c_str());
@@ -1277,7 +1277,7 @@ private:
         << body_x << ',' << body_y << ',' << body_vx << ',' << body_vy << ','
         << pwm[0] << ',' << pwm[1] << ',' << pwm[2] << ','
         << direction[0] << ',' << direction[1] << ',' << direction[2] << ','
-        << wheel_scale << '\\n';
+        << wheel_scale << '\n';
       if (++pid_csv_rows_ % 250 == 0) {
         pid_csv_.flush();
       }
