@@ -578,19 +578,17 @@ void restore_terminal(TerminalState & terminal)
 namespace gamepad
 {
 // PS4 controller, read directly from the Linux joystick device.
-constexpr double DRIVE_SPEED = 0.75;     // m/s with the stick fully pushed
-constexpr double DRIVE_ACCEL = 0.65;     // m/s^2, how gently it speeds up
-constexpr double STOP_ACCEL = 0.65;      // m/s^2, how gently it stops
+constexpr double DRIVE_SPEED = 0.60;     // m/s with the stick fully pushed
+constexpr double DRIVE_ACCEL = 0.50;     // m/s^2, how gently it speeds up
+constexpr double STOP_ACCEL = 0.60;      // m/s^2, how gently it stops
 constexpr double DRIVE_LEAD = 0.11;      // m, while driving the target stays this close to the robot
 constexpr double DRIVE_SMOOTH_S = 0.15;  // s, softens the start and the end of speeding up
-constexpr double TURN_SPEED = 2.0;       // rad/s with the right stick fully pushed
+constexpr double TURN_SPEED = 1.3;       // rad/s with the right stick fully pushed
 constexpr double TURN_ACCEL = 3.0;       // rad/s^2
-constexpr double TURN_WHILE_DRIVING = 0.2;  // part of TURN_SPEED left at full driving speed
-constexpr double DRIVE_WHILE_TURNING = 0.65;  // part of DRIVE_SPEED left at full turning
-constexpr double TURN_KP = 1.0;          // turning speed added per rad/s that is missing
-constexpr double TURN_KI = 4.0;          // 1/s, makes the gyro reach the wanted turning speed
-constexpr double TURN_STOP_S = 3.0;      // s, how long it actively stops the turning afterwards
-constexpr double TURN_EXTRA_MAX = 4.5;   // rad/s, most that TURN_KI may add
+constexpr double TURN_WHILE_DRIVING = 0.4;  // part of TURN_SPEED left at full driving speed
+constexpr double DRIVE_WHILE_TURNING = 0.80;  // part of DRIVE_SPEED left at full turning
+constexpr double TURN_KI = 2.0;          // 1/s, makes the gyro reach the wanted turning speed
+constexpr double TURN_EXTRA_MAX = 1.7;   // rad/s, most that TURN_KI may add
 constexpr double TURN_SIGN = -1.0;       // stick right turns clockwise; Triangle swaps it
 constexpr double FRONT_DEG = 0.0;        // direction of "forward"; find it with the D-pad
 constexpr double FRONT_STEP_DEG = 15.0;
@@ -732,7 +730,7 @@ public:
 
     log_thread_ = std::thread(&BallbotCombinedNode::log_loop, this);
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
-    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 11");
+    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 12");
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
     gamepad_thread_ = std::thread(&BallbotCombinedNode::gamepad_loop, this);
 
@@ -1726,7 +1724,6 @@ private:
         a_ref_y_ = 0.0;
         turn_ref_ = 0.0;
         turn_extra_ = 0.0;
-        turn_stop_left_ = 0.0;
         driving_ = false;
         wheel_ref_update({{0.0, 0.0, 0.0}});
         motors_on_.store(true);
@@ -1830,24 +1827,16 @@ private:
       const double drive_part = std::min(1.0, std::hypot(v_ref_x_, v_ref_y_) / gamepad::DRIVE_SPEED);
       const double turn_goal = wanted[2] * (1.0 - (1.0 - gamepad::TURN_WHILE_DRIVING) * drive_part);
       turn_ref_ += std::clamp(turn_goal - turn_ref_, -turn_change, turn_change);
-      // The ball spins the other way on the floor, so add speed until the gyro shows turn_ref_.
-      // After turning this also stops the robot instead of letting it coast.
+      // Part of the turning goes into the ball, so add speed until the gyro shows turn_ref_.
+      // Only slowly: feeding the gyro straight into the wheels makes them vibrate.
       if (std::abs(turn_ref_) > 0.01) {
-        turn_stop_left_ = gamepad::TURN_STOP_S;
-      } else {
-        turn_stop_left_ = std::max(0.0, turn_stop_left_ - dt);
-      }
-      double turn_fix = 0.0;
-      if (turn_stop_left_ > 0.0) {
-        const double missing = turn_ref_ - yaw_rate;
         turn_extra_ = std::clamp(
-          turn_extra_ + gamepad::TURN_KI * missing * dt,
+          turn_extra_ + gamepad::TURN_KI * (turn_ref_ - yaw_rate) * dt,
           -gamepad::TURN_EXTRA_MAX, gamepad::TURN_EXTRA_MAX);
-        turn_fix = gamepad::TURN_KP * missing;
       } else {
         turn_extra_ *= 1.0 - dt / 0.3;
       }
-      const double w_turn = (turn_ref_ + turn_extra_ + turn_fix) * lqr_control::R_BALL * c / lqr_control::r_k;
+      const double w_turn = (turn_ref_ + turn_extra_) * lqr_control::R_BALL * c / lqr_control::r_k;
 
       refs = {{-w3 + w_turn, -w2 + w_turn, -w1 + w_turn}};
       wheel_ref_update(refs, dt);
@@ -1988,7 +1977,6 @@ private:
   double a_ref_y_{0.0};
   double turn_ref_{0.0};
   double turn_extra_{0.0};
-  double turn_stop_left_{0.0};
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_sub_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
