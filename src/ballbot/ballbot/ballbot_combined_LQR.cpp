@@ -70,12 +70,9 @@ constexpr double PI = PI_VALUE;
 constexpr double TWO_PI = 2.0 * PI_VALUE;
 
 constexpr double G = 9.80665;
-// Accelerometer correction time constants. While driving, the accelerometer mostly feels the robot's
-// own acceleration, so it is trusted slowly; while held still with motors off, it is trusted quickly.
-constexpr double ACC_TAU_BALANCING_S = 4.0;
+// Accelerometer correction time constants while balancing and with the motors off.
+constexpr double ACC_TAU_BALANCING_S = 1.5;
 constexpr double ACC_TAU_IDLE_S = 0.4;
-constexpr double ACC_FULL_TRUST_ERROR = 0.25;
-constexpr double ACC_NO_TRUST_ERROR = 1.0;
 
 class I2cDevice
 {
@@ -178,12 +175,17 @@ class TiltEkf
 {
 public:
   std::array<double, 8> step(double ax, double ay, double az, double gx, double gy, double gz, double dt,
-    double acc_tau)
+    double acc_tau, double accel_pitch, double accel_roll)
   {
-    if (!initialized_) {
-      roll_ = std::atan2(ay, az);
-      pitch_ = std::atan2(-ax, std::sqrt(ay * ay + az * az));
+    // Angles from the balance position. Driving with acceleration a makes the accelerometer
+    // read a/G too little, so add it back.
+    const double roll_acc = std::atan2(ay, az) + ROLL_OFFSET + accel_roll / G;
+    const double pitch_acc =
+      std::atan2(-ax, std::sqrt(ay * ay + az * az)) + PITCH_OFFSET + accel_pitch / G;
 
+    if (!initialized_) {
+      roll_ = roll_acc;
+      pitch_ = pitch_acc;
       initialized_ = true;
     }
 
@@ -205,33 +207,9 @@ public:
     roll += dt * (p + sphi * tth * q + cphi * tth * r);
     pitch += dt * (cphi * q - sphi * r);
 
-    const double acc_norm = std::sqrt(ax * ax + ay * ay + az * az);
-    const double acc_error = std::abs(acc_norm - G);
-
-    if (acc_error < ACC_NO_TRUST_ERROR) {
-      const double roll_acc = std::atan2(ay, az);
-      const double pitch_acc = std::atan2(-ax, std::sqrt(ay * ay + az * az));
-
-      double y0 = roll_acc - roll;
-      if (y0 > PI) {
-        y0 -= TWO_PI;
-      } else if (y0 < -PI) {
-        y0 += TWO_PI;
-      }
-
-      const double y1 = pitch_acc - pitch;
-
-      const double k_full = std::min(1.0, dt / acc_tau);
-      double k_acc = k_full;
-      if (acc_error > ACC_FULL_TRUST_ERROR) {
-        const double scale = (ACC_NO_TRUST_ERROR - acc_error) /
-          (ACC_NO_TRUST_ERROR - ACC_FULL_TRUST_ERROR);
-        k_acc = k_full * scale;
-      }
-
-      roll += k_acc * y0;
-      pitch += k_acc * y1;
-    }
+    const double k_acc = std::min(1.0, dt / acc_tau);
+    roll += k_acc * std::remainder(roll_acc - roll, TWO_PI);
+    pitch += k_acc * (pitch_acc - pitch);
 
     roll_ = roll;
     pitch_ = pitch;
@@ -442,8 +420,8 @@ struct Gains
 
 constexpr double X_ERR_MAX = 1.0;      // m, returns to the start place unless pushed further than this
 constexpr double TRIM_MAX = 0.10;      // rad, largest balance-angle error the integral may correct
-constexpr double V_MAX = 1.2;          // m/s
-constexpr double ACCEL_PER_LEAN = 5.0;  // m/s^2 of driving acceleration that 1 rad of lean gives
+constexpr double V_MAX = 1.4;          // m/s
+constexpr double ACCEL_PER_LEAN = 6.0;  // m/s^2 of driving acceleration that 1 rad of lean gives
 constexpr double LEAD_MAX = 0.3;       // m, when driving the target waits if the robot is this far behind
 constexpr double ACCEL_MAX = 3.5;      // m/s^2, faster than this the wheels slip on the ball
 
@@ -590,12 +568,17 @@ void restore_terminal(TerminalState & terminal)
 namespace gamepad
 {
 // PS4 controller, read directly from the Linux joystick device.
-constexpr double DRIVE_SPEED = 0.35;     // m/s with the stick fully pushed
-constexpr double DRIVE_ACCEL = 0.5;     // m/s^2, how gently the target starts and stops
-constexpr double DRIVE_SMOOTH_S = 0.12;  // s, softens the start and the end of speeding up
+constexpr double DRIVE_SPEED = 0.55;     // m/s with the stick fully pushed
+constexpr double DRIVE_ACCEL = 0.5;      // m/s^2, how gently it speeds up
+constexpr double STOP_ACCEL = 0.8;       // m/s^2, how gently it stops
+constexpr double DRIVE_LEAD = 0.08;      // m, while driving the target stays this close to the robot
+constexpr double DRIVE_SMOOTH_S = 0.13;  // s, softens the start and the end of speeding up
 constexpr double TURN_SPEED = 1.0;       // rad/s with the right stick fully pushed
 constexpr double TURN_ACCEL = 3.0;       // rad/s^2
-constexpr double TURN_SIGN = 1.0;        // use -1.0 if it turns the wrong way (Triangle tests it)
+constexpr double TURN_WHILE_DRIVING = 0.5;  // part of TURN_SPEED left at full driving speed
+constexpr double TURN_KI = 2.0;          // 1/s, makes the gyro reach the wanted turning speed
+constexpr double TURN_EXTRA_MAX = 1.5;   // rad/s, most that TURN_KI may add
+constexpr double TURN_SIGN = -1.0;       // stick right turns clockwise; Triangle swaps it
 constexpr double FRONT_DEG = 0.0;        // direction of "forward"; find it with the D-pad
 constexpr double FRONT_STEP_DEG = 15.0;
 constexpr double DEADZONE = 0.15;
@@ -715,7 +698,7 @@ public:
     open_log();
 
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
-    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 3");
+    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 4");
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
     gamepad_thread_ = std::thread(&BallbotCombinedNode::gamepad_loop, this);
 
@@ -878,13 +861,34 @@ private:
       imu_filter_.learn_bias(gx, gy, gz, dt);
     }
 
+    // The robot's own acceleration from the wheels, turned into the IMU directions.
+    double vx = 0.0;
+    double vy = 0.0;
+    {
+      std::lock_guard<std::mutex> guard(wheel_lock_);
+      vx = lqr_vel_x_meas_;
+      vy = lqr_vel_y_meas_;
+    }
+    double accel_pitch = 0.0;
+    double accel_roll = 0.0;
+    if (motors_on_.load()) {
+      const double accel_x = (vx - imu_last_vx_) / dt + gz * vy;
+      const double accel_y = (vy - imu_last_vy_) / dt - gz * vx;
+      const double yaw = imu_filter::IMU_YAW_DEG * M_PI / 180.0;
+      accel_pitch = std::cos(yaw) * accel_x + std::sin(yaw) * accel_y;
+      accel_roll = -std::sin(yaw) * accel_x + std::cos(yaw) * accel_y;
+    }
+    imu_last_vx_ = vx;
+    imu_last_vy_ = vy;
+
     const auto state = imu_filter_.step(
       ax, ay, az, gx, gy, gz, dt,
-      motors_on_.load() ? imu_filter::ACC_TAU_BALANCING_S : imu_filter::ACC_TAU_IDLE_S);
+      motors_on_.load() ? imu_filter::ACC_TAU_BALANCING_S : imu_filter::ACC_TAU_IDLE_S,
+      accel_pitch, accel_roll);
 
     auto & data = imu_msg_.data;
-    data[0] = state[0] + imu_filter::ROLL_OFFSET;
-    data[1] = state[1] + imu_filter::PITCH_OFFSET;
+    data[0] = state[0];
+    data[1] = state[1];
     data[2] = state[2];
     data[3] = state[3];
     data[4] = state[4];
@@ -1525,6 +1529,8 @@ private:
         a_ref_x_ = 0.0;
         a_ref_y_ = 0.0;
         turn_ref_ = 0.0;
+        turn_extra_ = 0.0;
+        driving_ = false;
         wheel_ref_update({{0.0, 0.0, 0.0}});
         motors_on_.store(true);
         RCLCPP_INFO(get_logger(), "BALANCING: let go gently");
@@ -1552,7 +1558,9 @@ private:
       // Bring the driving speed gently to what the gamepad asks for.
       double ax = (drive_x_.load() - v_ref_x_) / (4.0 * gamepad::DRIVE_SMOOTH_S);
       double ay = (drive_y_.load() - v_ref_y_) / (4.0 * gamepad::DRIVE_SMOOTH_S);
-      const double limit = std::min(1.0, gamepad::DRIVE_ACCEL / std::max(std::hypot(ax, ay), 1e-6));
+      const bool stick_pushed = std::hypot(drive_x_.load(), drive_y_.load()) > 0.005;
+      const double max_accel = stick_pushed ? gamepad::DRIVE_ACCEL : gamepad::STOP_ACCEL;
+      const double limit = std::min(1.0, max_accel / std::max(std::hypot(ax, ay), 1e-6));
       ax *= limit;
       ay *= limit;
       a_ref_x_ += (ax - a_ref_x_) * dt / gamepad::DRIVE_SMOOTH_S;
@@ -1571,6 +1579,21 @@ private:
       double to_target_x = axis_x_.x_ref - x;
       double to_target_y = axis_y_.x_ref - y;
       keep_direction(to_target_x, to_target_y);
+
+      // While driving and stopping the target stays close, so the robot stops where it is and is
+      // not pulled back to an old place. When it stands, this place is held.
+      if (stick_pushed) {
+        driving_ = true;
+        stop_time_ = 0.0;
+      } else if (driving_) {
+        stop_time_ += dt;
+        driving_ = stop_time_ < 0.3 || (stop_time_ < 1.5 && std::hypot(vx, vy) > 0.08);
+      }
+      const double distance = std::hypot(to_target_x, to_target_y);
+      if (driving_ && distance > gamepad::DRIVE_LEAD) {
+        to_target_x *= gamepad::DRIVE_LEAD / distance;
+        to_target_y *= gamepad::DRIVE_LEAD / distance;
+      }
       axis_x_.x_ref = x + to_target_x;
       axis_y_.x_ref = y + to_target_y;
       keep_direction(axis_x_.v_cmd, axis_y_.v_cmd);
@@ -1601,8 +1624,18 @@ private:
 
       // The same extra speed on all wheels turns the robot and does not move it.
       const double turn_change = gamepad::TURN_ACCEL * dt;
-      turn_ref_ += std::clamp(turn_.load() - turn_ref_, -turn_change, turn_change);
-      const double w_turn = turn_ref_ * lqr_control::R_BALL * c / lqr_control::r_k;
+      const double drive_part = std::min(1.0, std::hypot(v_ref_x_, v_ref_y_) / gamepad::DRIVE_SPEED);
+      const double turn_goal = turn_.load() * (1.0 - (1.0 - gamepad::TURN_WHILE_DRIVING) * drive_part);
+      turn_ref_ += std::clamp(turn_goal - turn_ref_, -turn_change, turn_change);
+      // Part of the turning goes into the ball, so add speed until the gyro shows turn_ref_.
+      if (std::abs(turn_ref_) > 0.01) {
+        turn_extra_ = std::clamp(
+          turn_extra_ + gamepad::TURN_KI * (turn_ref_ - yaw_rate) * dt,
+          -gamepad::TURN_EXTRA_MAX, gamepad::TURN_EXTRA_MAX);
+      } else {
+        turn_extra_ *= 1.0 - dt / 0.3;
+      }
+      const double w_turn = (turn_ref_ + turn_extra_) * lqr_control::R_BALL * c / lqr_control::r_k;
 
       refs = {{-w3 + w_turn, -w2 + w_turn, -w1 + w_turn}};
       wheel_ref_update(refs);
@@ -1740,6 +1773,11 @@ private:
   double a_ref_x_{0.0};
   double a_ref_y_{0.0};
   double turn_ref_{0.0};
+  double turn_extra_{0.0};
+  bool driving_{false};
+  double stop_time_{0.0};
+  double imu_last_vx_{0.0};  // only used by the IMU loop
+  double imu_last_vy_{0.0};
 };
 
 int main(int argc, char ** argv)
