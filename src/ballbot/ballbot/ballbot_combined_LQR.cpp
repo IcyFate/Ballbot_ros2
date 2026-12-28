@@ -1,3 +1,4 @@
+#include <sys/file.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -685,8 +686,8 @@ public:
   : Node("ballbot_combined_node"),
     imu_i2c_("/dev/i2c-1", imu_filter::I2C_ADDRESS),
     imu_last_time_(std::chrono::steady_clock::now()),
-    wheel_last_time_(get_clock()->now()),
-    lqr_last_time_(get_clock()->now())
+    wheel_last_time_(std::chrono::steady_clock::now()),
+    lqr_last_time_(std::chrono::steady_clock::now())
   {
     // Print only errors in the terminal. Everything else is in the CSV log.
     get_logger().set_level(rclcpp::Logger::Level::Error);
@@ -742,7 +743,7 @@ public:
 
     log_thread_ = std::thread(&BallbotCombinedNode::log_loop, this);
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
-    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 14");
+    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 15");
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
     gamepad_thread_ = std::thread(&BallbotCombinedNode::gamepad_loop, this);
 
@@ -1267,8 +1268,9 @@ private:
       lqr_vel_x_meas_ = lqr_control::R_BALL * c * (phi_vel + psi_vel);
       lqr_vel_y_meas_ = lqr_control::R_BALL * c * (-phi_vel + psi_vel);
 
-      const auto now = get_clock()->now();
-      double dt = (now - wheel_last_time_).nanoseconds() * 1e-9;
+      // steady_clock: the normal clock jumps when the Raspberry Pi gets the time over wifi.
+      const auto now = std::chrono::steady_clock::now();
+      double dt = std::chrono::duration<double>(now - wheel_last_time_).count();
       wheel_last_time_ = now;
       dt = wheel_velocity::clamp(dt, wheel_velocity::DT_MIN, wheel_velocity::DT_MAX);
 
@@ -1356,8 +1358,6 @@ private:
       forward * std::sin(angle) + right * std::cos(angle), cmd_vel_[2]}};
   }
 
-  // Place and heading since the program started, from the wheels and the gyro. They stand still
-  // while the motors are off, because the wheels may turn in the air then.
   // Turning speed that brings the robot back to the direction it had when the turning ended.
   double hold_direction(double yaw_rate)
   {
@@ -1382,6 +1382,8 @@ private:
     return std::clamp(gamepad::HOLD_KP * error, -gamepad::HOLD_SPEED, gamepad::HOLD_SPEED);
   }
 
+  // Place and heading since the program started, from the wheels and the gyro. They stand still
+  // while the motors are off, because the wheels may turn in the air then.
   void update_odometry(
     const rclcpp::Time & stamp, double x, double y, double vx, double vy, double yaw_rate, double dt)
   {
@@ -1721,8 +1723,9 @@ private:
   void lqr_control_loop()
   {
     const auto now = get_clock()->now();
-    double dt = (now - lqr_last_time_).nanoseconds() * 1e-9;
-    lqr_last_time_ = now;
+    const auto steady_now = std::chrono::steady_clock::now();
+    double dt = std::chrono::duration<double>(steady_now - lqr_last_time_).count();
+    lqr_last_time_ = steady_now;
     if (dt <= 0.0) {
       return;
     }
@@ -1920,7 +1923,10 @@ private:
       vel_pub_->publish(lqr_msg_);
     }
 
-    {
+    // With the motors off nothing is logged, except the first seconds after stopping. The program
+    // may run all day after an automatic start.
+    log_time_left_ = motors_on_.load() ? 2.0 : std::max(0.0, log_time_left_ - dt);
+    if (log_time_left_ > 0.0) {
       csv_row_.str("");
       csv_row_ << now.nanoseconds() << ',' << dt << ',' << (motors_on_.load() ? 1 : 0) << ','
            << gain_scale_.load() << ',' << pitch << ',' << roll << ',' << pitch_rate << ','
@@ -2006,7 +2012,7 @@ private:
   std::array<double, wheel_velocity::WHEEL_COUNT> wheel_ref_vel_{{0.0, 0.0, 0.0}};
   std::array<double, wheel_velocity::WHEEL_COUNT> wheel_ref_rate_{{0.0, 0.0, 0.0}};
   std::array<double, wheel_velocity::WHEEL_COUNT> wheel_meas_vel_{{0.0, 0.0, 0.0}};
-  rclcpp::Time wheel_last_time_;
+  std::chrono::steady_clock::time_point wheel_last_time_;
   std::array<lqr_core::Wheel, wheel_velocity::WHEEL_COUNT> wheel_ctrl_{};
   std::array<int, wheel_velocity::WHEEL_COUNT> wheel_pwm_{{0, 0, 0}};
   std_msgs::msg::Int32MultiArray dir_msg_;
@@ -2027,6 +2033,7 @@ private:
   std::ofstream csv_;
   std::string csv_path_;
   std::ostringstream csv_row_;
+  double log_time_left_{0.0};
   std::mutex log_lock_;
   std::string log_rows_;
   std::vector<std::pair<bool, std::string>> log_messages_;
@@ -2035,7 +2042,7 @@ private:
   uint64_t imu_count_{0};
   std::array<double, 3> imu_acc_{{0.0, 0.0, 0.0}};
   std::array<double, wheel_velocity::WHEEL_COUNT> wheel_distance_{{0.0, 0.0, 0.0}};
-  rclcpp::Time lqr_last_time_;
+  std::chrono::steady_clock::time_point lqr_last_time_;
   std_msgs::msg::Float64MultiArray lqr_msg_;
 
   std::atomic<bool> keyboard_stop_{false};
@@ -2075,6 +2082,14 @@ private:
 
 int main(int argc, char ** argv)
 {
+  // Two programs at once would both drive the motors.
+  const int lock_file = ::open("/tmp/ballbot_LQR.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+  if (lock_file < 0 || ::flock(lock_file, LOCK_EX | LOCK_NB) != 0) {
+    std::fprintf(
+      stderr, "The robot program is already running. Stop it first: sudo systemctl stop ballbot\n");
+    return 1;
+  }
+
   rclcpp::init(argc, argv);
 
   std::shared_ptr<BallbotCombinedNode> node;
