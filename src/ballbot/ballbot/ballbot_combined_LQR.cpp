@@ -50,8 +50,14 @@ constexpr double PI_VALUE = 3.14159265358979323846;
 constexpr double GYRO_LSB_TO_RAD_S = 0.00875 * PI_VALUE / 180.0;
 constexpr double ACC_LSB_TO_MS2 = 0.244e-3 * 9.80665;
 
-constexpr double ROLL_OFFSET = 0.042;
-constexpr double PITCH_OFFSET = -0.025;
+// Balance angle measured from the accelerometer in the balancing logs of 2026-12-28.
+constexpr double ROLL_OFFSET = 0.057;
+constexpr double PITCH_OFFSET = -0.034;
+// Gyro reading at rest, rad/s. Relearned whenever the robot stands still with the motors off.
+constexpr double GYRO_BIAS_X = 0.0093;
+constexpr double GYRO_BIAS_Y = -0.0018;
+constexpr double GYRO_STILL_STD = 0.012;   // more movement than this is not "still"
+constexpr double GYRO_BIAS_MAX = 0.05;
 
 constexpr double PI = PI_VALUE;
 constexpr double TWO_PI = 2.0 * PI_VALUE;
@@ -171,10 +177,6 @@ public:
       roll_ = std::atan2(ay, az);
       pitch_ = std::atan2(-ax, std::sqrt(ay * ay + az * az));
 
-      bx_ = 0.0;
-      by_ = 0.0;
-      bz_ = 0.0;
-
       initialized_ = true;
     }
 
@@ -230,12 +232,54 @@ public:
     return {roll, pitch, p, q, r, bx, by, bz};
   }
 
+  // Call only while the motors are off. Averages one second and keeps it if nothing moved.
+  void learn_bias(double gx, double gy, double gz, double dt)
+  {
+    const std::array<double, 3> g{{gx, gy, gz}};
+    for (size_t i = 0; i < 3; ++i) {
+      sum_[i] += g[i];
+      sum_sq_[i] += g[i] * g[i];
+    }
+    ++count_;
+    time_ += dt;
+    if (time_ < 1.0) {
+      return;
+    }
+
+    std::array<double, 3> mean{};
+    bool still = count_ > 50;
+    for (size_t i = 0; i < 3; ++i) {
+      mean[i] = sum_[i] / count_;
+      const double variance = sum_sq_[i] / count_ - mean[i] * mean[i];
+      still = still && variance < GYRO_STILL_STD * GYRO_STILL_STD &&
+        std::abs(mean[i]) < GYRO_BIAS_MAX;
+    }
+    if (still) {
+      bx_ += 0.5 * (mean[0] - bx_);
+      by_ += 0.5 * (mean[1] - by_);
+      bz_ += 0.5 * (mean[2] - bz_);
+    }
+    reset_bias_window();
+  }
+
+  void reset_bias_window()
+  {
+    sum_ = {};
+    sum_sq_ = {};
+    count_ = 0;
+    time_ = 0.0;
+  }
+
 private:
   double roll_{0.0};
   double pitch_{0.0};
-  double bx_{0.0};
-  double by_{0.0};
+  double bx_{GYRO_BIAS_X};
+  double by_{GYRO_BIAS_Y};
   double bz_{0.0};
+  std::array<double, 3> sum_{};
+  std::array<double, 3> sum_sq_{};
+  int count_{0};
+  double time_{0.0};
   bool initialized_{false};
 };
 }  // namespace imu_filter
@@ -389,7 +433,7 @@ struct Gains
   double th, thd, x, v, c, i;
 };
 
-constexpr double X_ERR_MAX = 0.25;     // m, a robot pushed further than this holds the new place
+constexpr double X_ERR_MAX = 1.0;      // m, returns to the start place unless pushed further than this
 constexpr double TRIM_MAX = 0.10;      // rad, largest balance-angle error the integral may correct
 constexpr double V_MAX = 1.2;          // m/s
 constexpr double ACCEL_MAX = 4.0;      // m/s^2, faster than this the wheels slip on the ball
@@ -428,9 +472,9 @@ struct Axis
 struct Wheel
 {
   double kff{3.1};        // PWM per rad/s
-  double friction{45.0};  // PWM, a bit less than the ~60 identified, so it never over-compensates
-  double kp{20.0};        // PWM per rad/s of error
-  double ki{40.0};        // PWM per rad of error
+  double friction{50.0};  // PWM, friction measured in the logs is 35-55
+  double kp{25.0};        // PWM per rad/s of error
+  double ki{26.0};        // PWM per rad of error
   double integral{0.0};   // PWM
 
   void reset() {integral = 0.0;}
@@ -454,10 +498,9 @@ namespace lqr_control
 {
 constexpr double r_k = 0.0425;
 
-// Feedback gains found in simulation with the measured masses and the loose wheel-ball contact
-// (about 55 ms from wheel motion to body reaction) seen in ballbot_pid_telemetry.csv.
-//                              theta  theta_dot  x    v    v_cmd  integral(x)
-constexpr lqr_core::Gains GAINS{13.0, 13.0, 1.1, 5.0, -2.4, 0.04};
+// Feedback gains found in simulation matched to the balancing logs of 2026-12-28.
+//                              theta theta_dot x     v     v_cmd  integral(x)
+constexpr lqr_core::Gains GAINS{11.4, 7.7, 0.72, 4.9, -1.07, 0.30};
 constexpr double GAIN_SCALE_STEP = 0.1;
 
 constexpr double MAX_START_TILT = 0.15;  // rad
@@ -730,6 +773,12 @@ private:
     const double gx = gx_raw * imu_filter::GYRO_LSB_TO_RAD_S;
     const double gy = gy_raw * imu_filter::GYRO_LSB_TO_RAD_S;
     const double gz = gz_raw * imu_filter::GYRO_LSB_TO_RAD_S;
+
+    if (motors_on_.load()) {
+      imu_filter_.reset_bias_window();
+    } else {
+      imu_filter_.learn_bias(gx, gy, gz, dt);
+    }
 
     const auto state = imu_filter_.step(
       ax, ay, az, gx, gy, gz, dt,
