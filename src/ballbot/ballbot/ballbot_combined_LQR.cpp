@@ -58,6 +58,9 @@ constexpr double GYRO_BIAS_X = 0.0093;
 constexpr double GYRO_BIAS_Y = -0.0018;
 constexpr double GYRO_STILL_STD = 0.012;   // more movement than this is not "still"
 constexpr double GYRO_BIAS_MAX = 0.05;
+// The IMU axes are turned a few degrees from the wheel directions. Without this the robot
+// slowly starts circling (clockwise in x/y). Measured from the logs: 2 to 10 degrees.
+constexpr double IMU_YAW_DEG = 7.0;
 
 constexpr double PI = PI_VALUE;
 constexpr double TWO_PI = 2.0 * PI_VALUE;
@@ -65,7 +68,7 @@ constexpr double TWO_PI = 2.0 * PI_VALUE;
 constexpr double G = 9.80665;
 // Accelerometer correction time constants. While driving, the accelerometer mostly feels the robot's
 // own acceleration, so it is trusted slowly; while held still with motors off, it is trusted quickly.
-constexpr double ACC_TAU_BALANCING_S = 3.4;
+constexpr double ACC_TAU_BALANCING_S = 4.0;
 constexpr double ACC_TAU_IDLE_S = 0.4;
 constexpr double ACC_FULL_TRUST_ERROR = 0.25;
 constexpr double ACC_NO_TRUST_ERROR = 1.0;
@@ -436,7 +439,7 @@ struct Gains
 constexpr double X_ERR_MAX = 1.0;      // m, returns to the start place unless pushed further than this
 constexpr double TRIM_MAX = 0.10;      // rad, largest balance-angle error the integral may correct
 constexpr double V_MAX = 1.2;          // m/s
-constexpr double ACCEL_MAX = 4.0;      // m/s^2, faster than this the wheels slip on the ball
+constexpr double ACCEL_MAX = 3.5;      // m/s^2, faster than this the wheels slip on the ball
 
 struct Axis
 {
@@ -472,9 +475,9 @@ struct Axis
 struct Wheel
 {
   double kff{3.1};        // PWM per rad/s
-  double friction{50.0};  // PWM, friction measured in the logs is 35-55
+  double friction{42.0};  // PWM, friction measured in the logs is 35-55
   double kp{25.0};        // PWM per rad/s of error
-  double ki{26.0};        // PWM per rad of error
+  double ki{12.0};        // PWM per rad of error
   double integral{0.0};   // PWM
 
   void reset() {integral = 0.0;}
@@ -500,7 +503,7 @@ constexpr double r_k = 0.0425;
 
 // Feedback gains found in simulation matched to the balancing logs of 2026-12-28.
 //                              theta theta_dot x     v     v_cmd  integral(x)
-constexpr lqr_core::Gains GAINS{11.4, 7.7, 0.72, 4.9, -1.07, 0.30};
+constexpr lqr_core::Gains GAINS{16.0, 6.5, 1.25, 4.0, -0.85, 0.08};
 constexpr double GAIN_SCALE_STEP = 0.1;
 
 constexpr double MAX_START_TILT = 0.15;  // rad
@@ -1302,8 +1305,15 @@ private:
     if (motors_on_.load()) {
       // x axis <-> pitch, y axis <-> roll
       const auto k = scaled_gains();
-      const double cmd_x = axis_x_.step(k, pitch, pitch_rate, x, vx, dt);
-      const double cmd_y = axis_y_.step(k, roll, roll_rate, y, vy, dt);
+      // Turn the IMU tilt into the wheel directions.
+      static const double imu_c = std::cos(imu_filter::IMU_YAW_DEG * M_PI / 180.0);
+      static const double imu_s = std::sin(imu_filter::IMU_YAW_DEG * M_PI / 180.0);
+      const double tilt_x = imu_c * pitch - imu_s * roll;
+      const double tilt_y = imu_s * pitch + imu_c * roll;
+      const double tilt_rate_x = imu_c * pitch_rate - imu_s * roll_rate;
+      const double tilt_rate_y = imu_s * pitch_rate + imu_c * roll_rate;
+      const double cmd_x = axis_x_.step(k, tilt_x, tilt_rate_x, x, vx, dt);
+      const double cmd_y = axis_y_.step(k, tilt_y, tilt_rate_y, y, vy, dt);
 
       const double c = lqr_control::SQRT2_2;
       const double vx_r = c * cmd_x - c * cmd_y;
