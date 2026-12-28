@@ -590,8 +590,12 @@ void restore_terminal(TerminalState & terminal)
 namespace gamepad
 {
 // PS4 controller, read directly from the Linux joystick device.
-constexpr double DRIVE_SPEED = 0.20;     // m/s with the stick fully pushed
-constexpr double DRIVE_ACCEL = 0.30;     // m/s^2, how gently the target starts and stops
+constexpr double DRIVE_SPEED = 0.35;     // m/s with the stick fully pushed
+constexpr double DRIVE_ACCEL = 0.5;     // m/s^2, how gently the target starts and stops
+constexpr double DRIVE_SMOOTH_S = 0.12;  // s, softens the start and the end of speeding up
+constexpr double TURN_SPEED = 1.0;       // rad/s with the right stick fully pushed
+constexpr double TURN_ACCEL = 3.0;       // rad/s^2
+constexpr double TURN_SIGN = 1.0;        // use -1.0 if it turns the wrong way (Triangle tests it)
 constexpr double FRONT_DEG = 0.0;        // direction of "forward"; find it with the D-pad
 constexpr double FRONT_STEP_DEG = 15.0;
 constexpr double DEADZONE = 0.15;
@@ -600,8 +604,10 @@ constexpr double SILENCE_TIMEOUT_S = 2.0;  // used only if the motion sensor can
 
 constexpr int AXIS_LEFT_X = 0;
 constexpr int AXIS_LEFT_Y = 1;
+constexpr int AXIS_RIGHT_X = 3;
 constexpr int AXIS_DPAD_X = 6;
 constexpr int BUTTON_CIRCLE = 1;
+constexpr int BUTTON_TRIANGLE = 2;
 constexpr int BUTTON_OPTIONS = 9;
 
 // Opens the PS4 controller if it is connected. Returns -1 if not.
@@ -709,7 +715,7 @@ public:
     open_log();
 
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
-    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 2");
+    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 3");
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
     gamepad_thread_ = std::thread(&BallbotCombinedNode::gamepad_loop, this);
 
@@ -722,7 +728,7 @@ public:
       get_logger(),
       "MOTORS OFF. Hold the robot upright on the ball and press SPACE or Options to start.");
     RCLCPP_INFO(get_logger(), "Keys: SPACE -> start, q/a -> all gains +/-10%%, x -> exit");
-    RCLCPP_INFO(get_logger(), "PS4: Options -> start, left stick -> drive, Circle -> motors off");
+    RCLCPP_INFO(get_logger(), "PS4: Options -> start, left stick -> drive, right stick -> turn, Circle -> motors off");
     lqr_print_status();
   }
 
@@ -1221,7 +1227,8 @@ private:
     return {g.th * s, g.thd * s, g.x * s, g.v * s, g.c * s, g.i * s};
   }
 
-  // Left stick: drive. Options: start. Circle: motors off.
+  // Left stick: drive. Right stick: turn. Options: start. Circle: motors off.
+  // Triangle: swap the turning direction.
   // D-pad left/right: turn the direction that counts as "forward".
   void gamepad_loop()
   {
@@ -1232,8 +1239,10 @@ private:
     const auto stop_driving = [this]() {
         drive_x_.store(0.0);
         drive_y_.store(0.0);
+        turn_.store(0.0);
       };
     double front_deg = gamepad::FRONT_DEG;
+    double turn_sign = gamepad::TURN_SIGN;
 
     while (!keyboard_stop_.load() && rclcpp::ok()) {
       std::string name;
@@ -1244,7 +1253,7 @@ private:
       }
       const int motion_fd = gamepad::open_motion_sensor(name);
       RCLCPP_INFO(
-        get_logger(), "GAMEPAD connected (%s). Drive with the left stick.", name.c_str());
+        get_logger(), "GAMEPAD connected (%s). Left stick: drive, right stick: turn.", name.c_str());
       if (motion_fd < 0) {
         RCLCPP_WARN(
           get_logger(), "Gamepad signal check is limited: a lost signal is noticed after %.0f s.",
@@ -1252,7 +1261,7 @@ private:
       }
 
       std::array<double, 8> axes{};
-      bool stick_ready = false;  // the stick must be in the middle once before it can drive
+      bool stick_ready = false;  // both sticks must be in the middle once before they work
       auto last_event = Clock::now();
       auto last_motion = Clock::now();
       bool connected = true;
@@ -1292,6 +1301,9 @@ private:
               gamepad_stop_request_.store(true);
             } else if (event.number == gamepad::BUTTON_OPTIONS) {
               start_request_.store(true);
+            } else if (event.number == gamepad::BUTTON_TRIANGLE) {
+              turn_sign = -turn_sign;
+              RCLCPP_INFO(get_logger(), "GAMEPAD turning direction: %.0f", turn_sign);
             }
           }
         }
@@ -1308,17 +1320,24 @@ private:
         double right = axes[gamepad::AXIS_LEFT_X];
         double forward = -axes[gamepad::AXIS_LEFT_Y];
         const double push = std::hypot(right, forward);
-        if (push < gamepad::DEADZONE) {
+        const double turn = axes[gamepad::AXIS_RIGHT_X];
+        if (push < gamepad::DEADZONE && std::abs(turn) < gamepad::DEADZONE) {
           stick_ready = true;
         }
-        if (!connected || !ok || !stick_ready || push < gamepad::DEADZONE) {
+        if (!connected || !ok || !stick_ready) {
           stop_driving();
           continue;
         }
-        const double strength =
-          (std::min(push, 1.0) - gamepad::DEADZONE) / (1.0 - gamepad::DEADZONE);
-        forward *= gamepad::DRIVE_SPEED * strength / push;
-        right *= gamepad::DRIVE_SPEED * strength / push;
+        // 0 inside the dead zone, 1 when fully pushed
+        const auto strength = [](double amount) {
+            return std::max(0.0, std::min(amount, 1.0) - gamepad::DEADZONE) /
+                   (1.0 - gamepad::DEADZONE);
+          };
+        turn_.store(
+          std::copysign(gamepad::TURN_SPEED * strength(std::abs(turn)), turn) * turn_sign);
+        const double speed = gamepad::DRIVE_SPEED * strength(push) / std::max(push, 1e-6);
+        forward *= speed;
+        right *= speed;
         const double angle = front_deg * M_PI / 180.0;
         drive_x_.store(forward * std::cos(angle) - right * std::sin(angle));
         drive_y_.store(forward * std::sin(angle) + right * std::cos(angle));
@@ -1422,7 +1441,7 @@ private:
       "x_m,y_m,vx_mps,vy_mps,x_ref_m,y_ref_m,xi_x,xi_y,cmd_x,cmd_y,"
       "w1_ref,w2_ref,w3_ref,w1_meas,w2_meas,w3_meas,w1_pwm,w2_pwm,w3_pwm,"
       "d1_m,d2_m,d3_m,imu_age_s,imu_count,acc_pitch_rad,acc_roll_rad,acc_norm,"
-      "vref_x_mps,vref_y_mps,gamepad\n";
+      "vref_x_mps,vref_y_mps,gamepad,turn_ref_rad_s,yaw_rate_rad_s\n";
     csv_.flush();
     RCLCPP_INFO(get_logger(), "LQR LOG: %s", csv_path_.c_str());
   }
@@ -1450,6 +1469,7 @@ private:
     double pitch = 0.0;
     double roll_rate = 0.0;
     double pitch_rate = 0.0;
+    double yaw_rate = 0.0;
     double imu_age = 0.0;
     uint64_t imu_count = 0;
     std::array<double, 3> acc{};
@@ -1459,6 +1479,7 @@ private:
       pitch = imu_state_[1];
       roll_rate = imu_state_[2];
       pitch_rate = imu_state_[3];
+      yaw_rate = imu_state_[4];
       imu_count = imu_count_;
       acc = imu_acc_;
       imu_age = std::chrono::duration<double>(
@@ -1501,6 +1522,9 @@ private:
         axis_y_.start(y);
         v_ref_x_ = 0.0;
         v_ref_y_ = 0.0;
+        a_ref_x_ = 0.0;
+        a_ref_y_ = 0.0;
+        turn_ref_ = 0.0;
         wheel_ref_update({{0.0, 0.0, 0.0}});
         motors_on_.store(true);
         RCLCPP_INFO(get_logger(), "BALANCING: let go gently");
@@ -1526,18 +1550,37 @@ private:
       const double tilt_rate_y = imu_s * pitch_rate + imu_c * roll_rate;
 
       // Bring the driving speed gently to what the gamepad asks for.
-      const double dvx = drive_x_.load() - v_ref_x_;
-      const double dvy = drive_y_.load() - v_ref_y_;
-      const double change = std::hypot(dvx, dvy);
-      const double max_change = gamepad::DRIVE_ACCEL * dt;
-      const double part = change > max_change ? max_change / change : 1.0;
-      v_ref_x_ += part * dvx;
-      v_ref_y_ += part * dvy;
-      const double a_ref_x = part * dvx / dt;
-      const double a_ref_y = part * dvy / dt;
+      double ax = (drive_x_.load() - v_ref_x_) / (4.0 * gamepad::DRIVE_SMOOTH_S);
+      double ay = (drive_y_.load() - v_ref_y_) / (4.0 * gamepad::DRIVE_SMOOTH_S);
+      const double limit = std::min(1.0, gamepad::DRIVE_ACCEL / std::max(std::hypot(ax, ay), 1e-6));
+      ax *= limit;
+      ay *= limit;
+      a_ref_x_ += (ax - a_ref_x_) * dt / gamepad::DRIVE_SMOOTH_S;
+      a_ref_y_ += (ay - a_ref_y_) * dt / gamepad::DRIVE_SMOOTH_S;
+      v_ref_x_ += a_ref_x_ * dt;
+      v_ref_y_ += a_ref_y_ * dt;
 
-      const double cmd_x = axis_x_.step(k, tilt_x, tilt_rate_x, x, vx, v_ref_x_, a_ref_x, dt);
-      const double cmd_y = axis_y_.step(k, tilt_y, tilt_rate_y, y, vy, v_ref_y_, a_ref_y, dt);
+      // x and y turn with the robot. The target place and the speed keep their direction on the
+      // floor, so turn their numbers back.
+      const double turned = yaw_rate * dt;
+      const auto keep_direction = [turned](double & a, double & b) {
+          const double old_a = a;
+          a -= turned * b;
+          b += turned * old_a;
+        };
+      double to_target_x = axis_x_.x_ref - x;
+      double to_target_y = axis_y_.x_ref - y;
+      keep_direction(to_target_x, to_target_y);
+      axis_x_.x_ref = x + to_target_x;
+      axis_y_.x_ref = y + to_target_y;
+      keep_direction(axis_x_.v_cmd, axis_y_.v_cmd);
+
+      // Driving a curve also needs acceleration to the inside.
+      const double a_x = a_ref_x_ + yaw_rate * v_ref_y_;
+      const double a_y = a_ref_y_ - yaw_rate * v_ref_x_;
+
+      const double cmd_x = axis_x_.step(k, tilt_x, tilt_rate_x, x, vx, v_ref_x_, a_x, dt);
+      const double cmd_y = axis_y_.step(k, tilt_y, tilt_rate_y, y, vy, v_ref_y_, a_y, dt);
 
       const double c = lqr_control::SQRT2_2;
       const double vx_r = c * cmd_x - c * cmd_y;
@@ -1556,7 +1599,12 @@ private:
         axis_y_.v_cmd *= scale;
       }
 
-      refs = {{-w3, -w2, -w1}};
+      // The same extra speed on all wheels turns the robot and does not move it.
+      const double turn_change = gamepad::TURN_ACCEL * dt;
+      turn_ref_ += std::clamp(turn_.load() - turn_ref_, -turn_change, turn_change);
+      const double w_turn = turn_ref_ * lqr_control::R_BALL * c / lqr_control::r_k;
+
+      refs = {{-w3 + w_turn, -w2 + w_turn, -w1 + w_turn}};
       wheel_ref_update(refs);
     }
 
@@ -1576,7 +1624,8 @@ private:
            << pwm[0] << ',' << pwm[1] << ',' << pwm[2] << ','
            << wheel_distance[0] << ',' << wheel_distance[1] << ',' << wheel_distance[2] << ','
            << imu_age << ',' << imu_count << ',' << acc[0] << ',' << acc[1] << ',' << acc[2] << ','
-           << v_ref_x_ << ',' << v_ref_y_ << ',' << (gamepad_connected_.load() ? 1 : 0) << '\n';
+           << v_ref_x_ << ',' << v_ref_y_ << ',' << (gamepad_connected_.load() ? 1 : 0) << ','
+           << turn_ref_ << ',' << yaw_rate << '\n';
       if (++csv_rows_ % 250 == 0 || csv_flush_request_) {
         csv_flush_request_ = false;
         csv_.flush();
@@ -1685,8 +1734,12 @@ private:
   std::atomic<bool> gamepad_stop_request_{false};
   std::atomic<double> drive_x_{0.0};
   std::atomic<double> drive_y_{0.0};
+  std::atomic<double> turn_{0.0};
   double v_ref_x_{0.0};
   double v_ref_y_{0.0};
+  double a_ref_x_{0.0};
+  double a_ref_y_{0.0};
+  double turn_ref_{0.0};
 };
 
 int main(int argc, char ** argv)
