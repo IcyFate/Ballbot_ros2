@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <poll.h>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/ioctl.h>
@@ -29,6 +31,7 @@
 #include <tuple>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 #include <pigpiod_if2.h>
 
@@ -718,8 +721,9 @@ public:
 
     open_log();
 
+    log_thread_ = std::thread(&BallbotCombinedNode::log_loop, this);
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
-    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 5");
+    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 6");
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
     gamepad_thread_ = std::thread(&BallbotCombinedNode::gamepad_loop, this);
 
@@ -778,6 +782,12 @@ public:
 
       pigpio_stop(pi_);
       pi_ = -1;
+    }
+
+    // After the motors are off, wait until the whole log is written.
+    log_stop_.store(true);
+    if (log_thread_.joinable()) {
+      log_thread_.join();
     }
   }
 
@@ -1572,13 +1582,61 @@ private:
     RCLCPP_INFO(get_logger(), "LQR LOG: %s", csv_path_.c_str());
   }
 
+  // The SD card can be busy for seconds. The control loop must never wait for it, so it only puts
+  // text into memory here, and log_loop() does all the writing and printing.
+  void say(bool warning, const char * format, ...) __attribute__((format(printf, 3, 4)))
+  {
+    char text[320];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+    std::lock_guard<std::mutex> guard(log_lock_);
+    if (log_messages_.size() < 1000) {
+      log_messages_.emplace_back(warning, text);
+    }
+  }
+
+  void log_loop()
+  {
+    auto last_flush = std::chrono::steady_clock::now();
+    bool last_round = false;
+    while (!last_round) {
+      last_round = log_stop_.load();
+      std::string rows;
+      std::vector<std::pair<bool, std::string>> messages;
+      {
+        std::lock_guard<std::mutex> guard(log_lock_);
+        rows.swap(log_rows_);
+        messages.swap(log_messages_);
+      }
+      for (const auto & message : messages) {
+        if (message.first) {
+          RCLCPP_WARN(get_logger(), "%s", message.second.c_str());
+        } else {
+          RCLCPP_INFO(get_logger(), "%s", message.second.c_str());
+        }
+      }
+      if (csv_.is_open()) {
+        csv_.write(rows.data(), static_cast<std::streamsize>(rows.size()));
+        const auto now = std::chrono::steady_clock::now();
+        if (last_round || now - last_flush > std::chrono::seconds(1)) {
+          last_flush = now;
+          csv_.flush();
+        }
+      }
+      if (!last_round) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+    }
+  }
+
   void motors_off(const char * reason)
   {
     motors_on_.store(false);
     wheel_ref_update({{0.0, 0.0, 0.0}});
-    RCLCPP_WARN(get_logger(), "MOTORS OFF: %s. Press Options or SPACE to start again.", reason);
-    csv_flush_request_ = true;
-    RCLCPP_INFO(get_logger(), "LQR LOG saved: %s", csv_path_.c_str());
+    say(true, "MOTORS OFF: %s. Press Options or SPACE to start again.", reason);
+    say(false, "LQR LOG: %s", csv_path_.c_str());
   }
 
   void lqr_control_loop()
@@ -1642,8 +1700,7 @@ private:
       }
     } else if (start_request && !motors_on_.load()) {
       if (!imu_ok || tilt > lqr_control::MAX_START_TILT) {
-        RCLCPP_WARN(
-          get_logger(), "Not started: hold it more upright (pitch=%.3f roll=%.3f)", pitch, roll);
+        say(true, "Not started: hold it more upright (pitch=%.3f roll=%.3f)", pitch, roll);
       } else {
         axis_x_.start(x);
         axis_y_.start(y);
@@ -1656,7 +1713,7 @@ private:
         driving_ = false;
         wheel_ref_update({{0.0, 0.0, 0.0}});
         motors_on_.store(true);
-        RCLCPP_INFO(get_logger(), "BALANCING: let go gently");
+        say(false, "BALANCING: let go gently");
       }
     }
 
@@ -1772,8 +1829,9 @@ private:
       vel_pub_->publish(lqr_msg_);
     }
 
-    if (csv_.is_open()) {
-      csv_ << now.nanoseconds() << ',' << dt << ',' << (motors_on_.load() ? 1 : 0) << ','
+    {
+      csv_row_.str("");
+      csv_row_ << now.nanoseconds() << ',' << dt << ',' << (motors_on_.load() ? 1 : 0) << ','
            << gain_scale_.load() << ',' << pitch << ',' << roll << ',' << pitch_rate << ','
            << roll_rate << ',' << x << ',' << y << ',' << vx << ',' << vy << ','
            << axis_x_.x_ref << ',' << axis_y_.x_ref << ',' << axis_x_.xi << ',' << axis_y_.xi << ','
@@ -1785,16 +1843,16 @@ private:
            << imu_age << ',' << imu_count << ',' << acc[0] << ',' << acc[1] << ',' << acc[2] << ','
            << v_ref_x_ << ',' << v_ref_y_ << ',' << (gamepad_connected_.load() ? 1 : 0) << ','
            << turn_ref_ << ',' << yaw_rate << '\n';
-      if (++csv_rows_ % 250 == 0 || csv_flush_request_) {
-        csv_flush_request_ = false;
-        csv_.flush();
+      std::lock_guard<std::mutex> guard(log_lock_);
+      if (log_rows_.size() < 20000000) {
+        log_rows_ += csv_row_.str();
       }
     }
 
     if (++lqr_log_counter_ >= 125) {
       lqr_log_counter_ = 0;
-      RCLCPP_INFO(
-        get_logger(), "%s pitch=%.3f roll=%.3f x=%.2f y=%.2f vx=%.2f vy=%.2f cmd=%.2f %.2f pad=%s",
+      say(
+        false, "%s pitch=%.3f roll=%.3f x=%.2f y=%.2f vx=%.2f vy=%.2f cmd=%.2f %.2f pad=%s",
         motors_on_.load() ? "ON " : "OFF", pitch, roll, x, y, vx, vy, axis_x_.v_cmd, axis_y_.v_cmd,
         gamepad_connected_.load() ? "yes" : "NO");
     }
@@ -1879,8 +1937,12 @@ private:
   std::chrono::steady_clock::time_point imu_stamp_{};
   std::ofstream csv_;
   std::string csv_path_;
-  uint64_t csv_rows_{0};
-  bool csv_flush_request_{false};
+  std::ostringstream csv_row_;
+  std::mutex log_lock_;
+  std::string log_rows_;
+  std::vector<std::pair<bool, std::string>> log_messages_;
+  std::atomic<bool> log_stop_{false};
+  std::thread log_thread_;
   uint64_t imu_count_{0};
   std::array<double, 3> imu_acc_{{0.0, 0.0, 0.0}};
   std::array<double, wheel_velocity::WHEEL_COUNT> wheel_distance_{{0.0, 0.0, 0.0}};
