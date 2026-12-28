@@ -593,6 +593,14 @@ constexpr double TURN_WHILE_DRIVING = 0.4;  // part of TURN_SPEED left at full d
 constexpr double DRIVE_WHILE_TURNING = 0.80;  // part of DRIVE_SPEED left at full turning
 constexpr double TURN_KI = 2.0;          // 1/s, makes the gyro reach the wanted turning speed
 constexpr double TURN_EXTRA_MAX = 1.7;   // rad/s, most that TURN_KI may add
+// Direction hold: without the turn stick the robot turns back when it was twisted. It is slow on
+// purpose, and small errors are left alone, so the wheels stay calm.
+constexpr bool HOLD_DIRECTION = true;
+constexpr double HOLD_START = 0.07;      // rad (4 deg), starts to turn back
+constexpr double HOLD_DONE = 0.02;       // rad (1 deg), good enough
+constexpr double HOLD_GIVE_UP = 0.8;     // rad (45 deg), twisted this far: keep the new direction
+constexpr double HOLD_KP = 1.5;          // rad/s per rad
+constexpr double HOLD_SPEED = 0.5;       // rad/s, fastest turning back
 constexpr double TURN_SIGN = -1.0;       // stick right turns clockwise; Triangle swaps it
 constexpr double FRONT_DEG = 0.0;        // direction of "forward"; find it with the D-pad
 constexpr double FRONT_STEP_DEG = 15.0;
@@ -734,7 +742,7 @@ public:
 
     log_thread_ = std::thread(&BallbotCombinedNode::log_loop, this);
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
-    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 13");
+    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 14");
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
     gamepad_thread_ = std::thread(&BallbotCombinedNode::gamepad_loop, this);
 
@@ -1350,6 +1358,30 @@ private:
 
   // Place and heading since the program started, from the wheels and the gyro. They stand still
   // while the motors are off, because the wheels may turn in the air then.
+  // Turning speed that brings the robot back to the direction it had when the turning ended.
+  double hold_direction(double yaw_rate)
+  {
+    if (!holding_) {
+      // First let the robot come to rest, then remember this direction.
+      if (std::abs(turn_ref_) < 0.02 && std::abs(yaw_rate) < 0.1) {
+        holding_ = true;
+        turning_back_ = false;
+        hold_heading_ = odom_heading_;
+      }
+      return 0.0;
+    }
+    const double error = std::remainder(hold_heading_ - odom_heading_, 2.0 * M_PI);
+    if (std::abs(error) > gamepad::HOLD_GIVE_UP) {
+      holding_ = false;
+      return 0.0;
+    }
+    turning_back_ = std::abs(error) > (turning_back_ ? gamepad::HOLD_DONE : gamepad::HOLD_START);
+    if (!turning_back_) {
+      return 0.0;
+    }
+    return std::clamp(gamepad::HOLD_KP * error, -gamepad::HOLD_SPEED, gamepad::HOLD_SPEED);
+  }
+
   void update_odometry(
     const rclcpp::Time & stamp, double x, double y, double vx, double vy, double yaw_rate, double dt)
   {
@@ -1623,7 +1655,8 @@ private:
       "x_m,y_m,vx_mps,vy_mps,x_ref_m,y_ref_m,xi_x,xi_y,cmd_x,cmd_y,"
       "w1_ref,w2_ref,w3_ref,w1_meas,w2_meas,w3_meas,w1_pwm,w2_pwm,w3_pwm,"
       "d1_m,d2_m,d3_m,imu_age_s,imu_count,acc_pitch_rad,acc_roll_rad,acc_norm,"
-      "vref_x_mps,vref_y_mps,gamepad,turn_ref_rad_s,yaw_rate_rad_s\n";
+      "vref_x_mps,vref_y_mps,gamepad,turn_ref_rad_s,yaw_rate_rad_s,"
+      "heading_rad,hold_heading_rad\n";
     csv_.flush();
     RCLCPP_INFO(get_logger(), "LQR LOG: %s", csv_path_.c_str());
   }
@@ -1756,6 +1789,7 @@ private:
         a_ref_y_ = 0.0;
         turn_ref_ = 0.0;
         turn_extra_ = 0.0;
+        holding_ = false;
         driving_ = false;
         wheel_ref_update({{0.0, 0.0, 0.0}});
         motors_on_.store(true);
@@ -1857,7 +1891,12 @@ private:
       // The same extra speed on all wheels turns the robot and does not move it.
       const double turn_change = gamepad::TURN_ACCEL * dt;
       const double drive_part = std::min(1.0, std::hypot(v_ref_x_, v_ref_y_) / gamepad::DRIVE_SPEED);
-      const double turn_goal = wanted[2] * (1.0 - (1.0 - gamepad::TURN_WHILE_DRIVING) * drive_part);
+      double turn_goal = wanted[2] * (1.0 - (1.0 - gamepad::TURN_WHILE_DRIVING) * drive_part);
+      if (gamepad::HOLD_DIRECTION && std::abs(wanted[2]) < 0.005) {
+        turn_goal = hold_direction(yaw_rate);
+      } else {
+        holding_ = false;
+      }
       turn_ref_ += std::clamp(turn_goal - turn_ref_, -turn_change, turn_change);
       // Part of the turning goes into the ball, so add speed until the gyro shows turn_ref_.
       // Only slowly: feeding the gyro straight into the wheels makes them vibrate.
@@ -1894,7 +1933,8 @@ private:
            << wheel_distance[0] << ',' << wheel_distance[1] << ',' << wheel_distance[2] << ','
            << imu_age << ',' << imu_count << ',' << acc[0] << ',' << acc[1] << ',' << acc[2] << ','
            << v_ref_x_ << ',' << v_ref_y_ << ',' << (gamepad_connected_.load() ? 1 : 0) << ','
-           << turn_ref_ << ',' << yaw_rate << '\n';
+           << turn_ref_ << ',' << yaw_rate << ','
+           << odom_heading_ << ',' << (holding_ ? hold_heading_ : odom_heading_) << '\n';
       std::lock_guard<std::mutex> guard(log_lock_);
       if (log_rows_.size() < 20000000) {
         log_rows_ += csv_row_.str();
@@ -2021,6 +2061,9 @@ private:
   double odom_x_{0.0};
   double odom_y_{0.0};
   double odom_heading_{0.0};
+  bool holding_{false};
+  bool turning_back_{false};
+  double hold_heading_{0.0};
   double odom_last_x_{0.0};
   double odom_last_y_{0.0};
   int odom_counter_{0};
