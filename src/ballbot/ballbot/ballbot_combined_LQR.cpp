@@ -51,16 +51,17 @@ constexpr double GYRO_LSB_TO_RAD_S = 0.00875 * PI_VALUE / 180.0;
 constexpr double ACC_LSB_TO_MS2 = 0.244e-3 * 9.80665;
 
 // Balance angle measured from the accelerometer in the balancing logs of 2026-12-28.
-constexpr double ROLL_OFFSET = 0.057;
-constexpr double PITCH_OFFSET = -0.034;
+constexpr double ROLL_OFFSET = 0.038;
+constexpr double PITCH_OFFSET = -0.039;
 // Gyro reading at rest, rad/s. Relearned whenever the robot stands still with the motors off.
 constexpr double GYRO_BIAS_X = 0.0093;
 constexpr double GYRO_BIAS_Y = -0.0018;
 constexpr double GYRO_STILL_STD = 0.012;   // more movement than this is not "still"
 constexpr double GYRO_BIAS_MAX = 0.05;
 // The IMU axes are turned a few degrees from the wheel directions. Without this the robot
-// slowly starts circling (clockwise in x/y). Measured from the logs: 2 to 10 degrees.
-constexpr double IMU_YAW_DEG = 7.0;
+// slowly starts circling (clockwise in x/y). With 7 degrees, clockwise swaying after a
+// push still faded 3 to 4 times slower than counterclockwise swaying.
+constexpr double IMU_YAW_DEG = 12.0;
 
 constexpr double PI = PI_VALUE;
 constexpr double TWO_PI = 2.0 * PI_VALUE;
