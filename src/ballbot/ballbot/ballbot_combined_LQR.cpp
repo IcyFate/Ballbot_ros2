@@ -673,6 +673,9 @@ public:
     wheel_last_time_(get_clock()->now()),
     lqr_last_time_(get_clock()->now())
   {
+    // Print only errors in the terminal. Everything else is in the CSV log.
+    get_logger().set_level(rclcpp::Logger::Level::Error);
+
     publish_compat_topics_ = declare_parameter<bool>("publish_compat_topics", true);
 
     if (publish_compat_topics_) {
@@ -724,7 +727,7 @@ public:
 
     log_thread_ = std::thread(&BallbotCombinedNode::log_loop, this);
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
-    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 7");
+    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 8");
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
     gamepad_thread_ = std::thread(&BallbotCombinedNode::gamepad_loop, this);
 
@@ -1850,13 +1853,6 @@ private:
       }
     }
 
-    if (++lqr_log_counter_ >= 125) {
-      lqr_log_counter_ = 0;
-      say(
-        false, "%s pitch=%.3f roll=%.3f x=%.2f y=%.2f vx=%.2f vy=%.2f cmd=%.2f %.2f pad=%s",
-        motors_on_.load() ? "ON " : "OFF", pitch, roll, x, y, vx, vy, axis_x_.v_cmd, axis_y_.v_cmd,
-        gamepad_connected_.load() ? "yes" : "NO");
-    }
   }
 
   bool publish_compat_topics_{true};
@@ -1948,7 +1944,6 @@ private:
   std::array<double, 3> imu_acc_{{0.0, 0.0, 0.0}};
   std::array<double, wheel_velocity::WHEEL_COUNT> wheel_distance_{{0.0, 0.0, 0.0}};
   rclcpp::Time lqr_last_time_;
-  int lqr_log_counter_{0};
   std_msgs::msg::Float64MultiArray lqr_msg_;
 
   std::atomic<bool> keyboard_stop_{false};
