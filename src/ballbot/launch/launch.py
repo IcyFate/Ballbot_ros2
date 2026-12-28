@@ -11,7 +11,7 @@ def generate_launch_description():
 
         Node(
             package='ballbot',
-            executable='ballbot_combined',
+            executable='ballbot_combined_LQR',
             name='ballbot_combined_node',
             output='screen',
         ),
