@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <cstdlib>
 #include <deque>
 #include <fcntl.h>
 #include <functional>
@@ -14,7 +16,6 @@
 #include <linux/i2c.h>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <sys/ioctl.h>
@@ -55,7 +56,10 @@ constexpr double PI = PI_VALUE;
 constexpr double TWO_PI = 2.0 * PI_VALUE;
 
 constexpr double G = 9.80665;
-constexpr double ACC_K = 0.005;
+// Accelerometer correction time constants. While driving, the accelerometer mostly feels the robot's
+// own acceleration, so it is trusted slowly; while held still with motors off, it is trusted quickly.
+constexpr double ACC_TAU_BALANCING_S = 3.4;
+constexpr double ACC_TAU_IDLE_S = 0.4;
 constexpr double ACC_FULL_TRUST_ERROR = 0.25;
 constexpr double ACC_NO_TRUST_ERROR = 1.0;
 
@@ -159,7 +163,8 @@ void initialize_lsm6dso32(I2cDevice & i2c)
 class TiltEkf
 {
 public:
-  std::array<double, 8> step(double ax, double ay, double az, double gx, double gy, double gz, double dt)
+  std::array<double, 8> step(double ax, double ay, double az, double gx, double gy, double gz, double dt,
+    double acc_tau)
   {
     if (!initialized_) {
       roll_ = std::atan2(ay, az);
@@ -206,11 +211,12 @@ public:
 
       const double y1 = pitch_acc - pitch;
 
-      double k_acc = ACC_K;
+      const double k_full = std::min(1.0, dt / acc_tau);
+      double k_acc = k_full;
       if (acc_error > ACC_FULL_TRUST_ERROR) {
         const double scale = (ACC_NO_TRUST_ERROR - acc_error) /
           (ACC_NO_TRUST_ERROR - ACC_FULL_TRUST_ERROR);
-        k_acc = ACC_K * scale;
+        k_acc = k_full * scale;
       }
 
       roll += k_acc * y0;
@@ -370,26 +376,93 @@ private:
 };
 }  // namespace wheel_velocity
 
+// ==== LQR CORE BEGIN (plain math, no ROS: the simulator compiles exactly this block) ====
+namespace lqr_core
+{
+// State feedback for one axis. All values are in the direction in which a positive command
+// drives the robot; theta > 0 means leaning toward + .
+//   accel = K_TH*theta + K_THD*theta_dot + K_X*x + K_V*v + K_C*v_cmd + K_I*integral(x)
+//   v_cmd += accel*dt
+struct Gains
+{
+  double th, thd, x, v, c, i;
+};
+
+constexpr double X_ERR_MAX = 0.25;     // m, a robot pushed further than this holds the new place
+constexpr double TRIM_MAX = 0.10;      // rad, largest balance-angle error the integral may correct
+constexpr double V_MAX = 1.2;          // m/s
+
+struct Axis
+{
+  double v_cmd{0.0};
+  double x_ref{0.0};
+  double xi{0.0};
+  double accel{0.0};
+
+  void start(double x_now)
+  {
+    v_cmd = 0.0;
+    xi = 0.0;
+    accel = 0.0;
+    x_ref = x_now;
+  }
+
+  double step(const Gains & k, double theta, double theta_dot, double x, double v, double dt)
+  {
+    x_ref = std::clamp(x_ref, x - X_ERR_MAX, x + X_ERR_MAX);
+    const double ex = x - x_ref;
+    if (k.i > 1e-9) {
+      const double lim = TRIM_MAX * k.th / k.i;
+      xi = std::clamp(xi + ex * dt, -lim, lim);
+    }
+    accel = k.th * theta + k.thd * theta_dot + k.x * ex + k.v * v + k.c * v_cmd + k.i * xi;
+    v_cmd = std::clamp(v_cmd + accel * dt, -V_MAX, V_MAX);
+    return v_cmd;
+  }
+};
+
+// Signed wheel speed controller: feedforward from the identified motor + PI on the signed error.
+struct Wheel
+{
+  double kff{3.1};        // PWM per rad/s
+  double friction{45.0};  // PWM, a bit less than the ~60 identified, so it never over-compensates
+  double kp{12.0};        // PWM per rad/s of error
+  double ki{40.0};        // PWM per rad of error
+  double integral{0.0};   // PWM
+
+  void reset() {integral = 0.0;}
+
+  double step(double ref, double meas, double dt)
+  {
+    const double err = ref - meas;
+    const double base = kff * ref + friction * std::tanh(ref / 1.0) + kp * err;
+    const double next = std::clamp(integral + ki * err * dt, -80.0, 80.0);
+    const double u = base + next;
+    if (std::abs(u) < 255.0 || u * err < 0.0) {
+      integral = next;
+    }
+    return std::clamp(base + integral, -255.0, 255.0);
+  }
+};
+}  // namespace lqr_core
+// ==== LQR CORE END ====
+
 namespace lqr_control
 {
 constexpr double r_k = 0.0425;
 
-constexpr double K1 = -20.0;
-constexpr double K2 = -10.0;
-constexpr double K3 = 1.0;
-constexpr double K4 = 1.0;
+// LQR gains computed for the motors identified from ballbot_pid_telemetry.csv.
+//                              theta  theta_dot  x     v     v_cmd  integral(x)
+constexpr lqr_core::Gains GAINS{81.5, 15.8, 11.0, 26.1, -12.8, 2.6};
+constexpr double GAIN_SCALE_STEP = 0.1;
 
-constexpr double K1_STEP = 1.0;
-constexpr double K2_STEP = 1.0;
-constexpr double K3_STEP = 0.2;
-constexpr double K4_STEP = 0.2;
+constexpr double MAX_START_TILT = 0.15;  // rad
+constexpr double FALL_TILT = 0.35;       // rad (20 deg): motors off
+constexpr double IMU_TIMEOUT_S = 0.05;
 
-constexpr double POS_SIGN_X = -1.0;
-constexpr double POS_SIGN_Y = -1.0;
-constexpr double VEL_SIGN_X = -1.0;
-constexpr double VEL_SIGN_Y = -1.0;
+// The encoders count negative when a wheel turns in its positive command direction.
+constexpr double ENCODER_SIGN = -1.0;
 
-constexpr double MIN_COMMAND_RAD = 0.0;
 constexpr double MAX_W_RAD = 35.0;
 
 constexpr double R_BALL = 0.125;
@@ -397,11 +470,6 @@ constexpr double R_BALL = 0.125;
 constexpr double PI_VALUE = 3.14159265358979323846;
 constexpr double SQRT3_2 = 0.86602540378;
 constexpr double SQRT2_2 = 0.70710678;
-
-constexpr double ANGLE_DEADBAND = 0.0;
-constexpr double RATE_DEADBAND = 0.0;
-constexpr double POSITION_DEADBAND = 0.0;
-constexpr double VELOCITY_DEADBAND = 0.0;
 
 struct TerminalState
 {
@@ -505,6 +573,15 @@ public:
 
     wheel_stop_all();
 
+    const char * home = std::getenv("HOME");
+    const std::string csv_path =
+      std::string(home != nullptr ? home : "/tmp") + "/ballbot_lqr_telemetry.csv";
+    csv_.open(csv_path, std::ios::out | std::ios::trunc);
+    csv_ << "time_ns,dt_s,motors_on,gain_scale,pitch_rad,roll_rad,pitch_rate_rad_s,roll_rate_rad_s,"
+      "x_m,y_m,vx_mps,vy_mps,x_ref_m,y_ref_m,xi_x,xi_y,cmd_x,cmd_y,"
+      "w1_ref,w2_ref,w3_ref,w1_meas,w2_meas,w3_meas,w1_pwm,w2_pwm,w3_pwm\n";
+    RCLCPP_INFO(get_logger(), "Telemetry CSV: %s", csv_path.c_str());
+
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
 
@@ -515,7 +592,8 @@ public:
       publish_compat_topics_ ? "true" : "false");
     RCLCPP_INFO(
       get_logger(),
-      "Keys: q/a -> K1 +/-1, w/s -> K2 +/-1, e/d -> K3 +/-0.2, r/f -> K4 +/-0.2, x -> exit");
+      "MOTORS OFF. Hold the robot upright on the ball and press SPACE to start.");
+    RCLCPP_INFO(get_logger(), "Keys: SPACE -> start/stop, q/a -> all gains +/-10%%, x -> exit");
     lqr_print_status();
   }
 
@@ -656,7 +734,9 @@ private:
     const double gy = gy_raw * imu_filter::GYRO_LSB_TO_RAD_S;
     const double gz = gz_raw * imu_filter::GYRO_LSB_TO_RAD_S;
 
-    const auto state = imu_filter_.step(ax, ay, az, gx, gy, gz, dt);
+    const auto state = imu_filter_.step(
+      ax, ay, az, gx, gy, gz, dt,
+      motors_on_.load() ? imu_filter::ACC_TAU_BALANCING_S : imu_filter::ACC_TAU_IDLE_S);
 
     auto & data = imu_msg_.data;
     data[0] = state[0] + imu_filter::ROLL_OFFSET;
@@ -678,6 +758,7 @@ private:
       imu_state_[5] = data[5];
       imu_state_[6] = data[6];
       imu_state_[7] = data[7];
+      imu_stamp_ = std::chrono::steady_clock::now();
     }
 
     if (publish_compat_topics_ && imu_pub_) {
@@ -882,8 +963,7 @@ private:
       std::lock_guard<std::mutex> guard(wheel_lock_);
       for (size_t i = 0; i < wheel_velocity::WHEEL_COUNT; ++i) {
         wheel_apply_motor(i, 0.0, 0);
-        wheel_pi_ctrl_[i].reset();
-        wheel_last_direction_[i] = 0;
+        wheel_ctrl_[i].reset();
       }
 
       for (size_t i = 0; i < wheel_velocity::WHEEL_COUNT; ++i) {
@@ -944,48 +1024,26 @@ private:
       lqr_vel_x_meas_ = lqr_control::R_BALL * c * (phi_vel + psi_vel);
       lqr_vel_y_meas_ = lqr_control::R_BALL * c * (-phi_vel + psi_vel);
 
-      if (!lqr_pos_x_ref_.has_value()) {
-        lqr_pos_x_ref_ = lqr_pos_x_meas_;
-        lqr_pos_y_ref_ = lqr_pos_y_meas_;
-      }
-
       const auto now = get_clock()->now();
       double dt = (now - wheel_last_time_).nanoseconds() * 1e-9;
       wheel_last_time_ = now;
       dt = wheel_velocity::clamp(dt, wheel_velocity::DT_MIN, wheel_velocity::DT_MAX);
 
       for (size_t i = 0; i < wheel_velocity::WHEEL_COUNT; ++i) {
-        const double ref = wheel_ref_vel_[i];
-        const double meas = wheel_meas_vel_[i];
-
-        if (std::abs(ref) < wheel_velocity::REF_DEADBAND_OMEGA) {
-          wheel_pi_ctrl_[i].reset();
+        if (!motors_on_.load()) {
+          wheel_ctrl_[i].reset();
+          wheel_pwm_[i] = 0;
           wheel_apply_motor(i, 0.0, 0);
-          dir_out[i] = 0;
           continue;
         }
 
-        const int direction = ref > 0.0 ? 1 : -1;
-
-        if (direction != wheel_last_direction_[i] && wheel_last_direction_[i] != 0) {
-          wheel_pi_ctrl_[i].reset();
-        }
-
-        wheel_last_direction_[i] = direction;
-
-        const double ref_abs = std::abs(ref);
-        const double meas_abs = std::abs(meas);
-
-        const auto [u, error] = wheel_pi_ctrl_[i].update(ref_abs, meas_abs, dt);
-        (void)error;
-
-        double duty = wheel_velocity::clamp(u, 0.0, wheel_velocity::PWM_MAX);
-        if (duty > 0.0) {
-          duty = std::max(wheel_velocity::PWM_START_MOVE, duty);
-        }
+        const double meas = lqr_control::ENCODER_SIGN * wheel_meas_vel_[i];
+        const double u = wheel_ctrl_[i].step(wheel_ref_vel_[i], meas, dt);
+        const int direction = u > 0.0 ? 1 : (u < 0.0 ? -1 : 0);
 
         dir_out[i] = direction;
-        wheel_apply_motor(i, duty, direction);
+        wheel_pwm_[i] = static_cast<int>(u);
+        wheel_apply_motor(i, std::abs(u), direction);
       }
 
       for (size_t i = 0; i < wheel_velocity::WHEEL_COUNT; ++i) {
@@ -1002,21 +1060,17 @@ private:
 
   void lqr_print_status()
   {
-    double k1 = 0.0;
-    double k2 = 0.0;
-    double k3 = 0.0;
-    double k4 = 0.0;
-    {
-      std::lock_guard<std::mutex> guard(lqr_gain_lock_);
-      k1 = lqr_k1_;
-      k2 = lqr_k2_;
-      k3 = lqr_k3_;
-      k4 = lqr_k4_;
-    }
-
+    const auto k = scaled_gains();
     RCLCPP_INFO(
-      get_logger(), "ACTUAL: K1=%.2f, K2=%.2f, K3=%.2f, K4=%.2f",
-      k1, k2, k3, k4);
+      get_logger(), "gains x%.1f: th=%.1f thd=%.1f x=%.1f v=%.1f v_cmd=%.1f i=%.2f",
+      gain_scale_.load(), k.th, k.thd, k.x, k.v, k.c, k.i);
+  }
+
+  lqr_core::Gains scaled_gains() const
+  {
+    const double s = gain_scale_.load();
+    const auto & g = lqr_control::GAINS;
+    return {g.th * s, g.thd * s, g.x * s, g.v * s, g.c * s, g.i * s};
   }
 
   void keyboard_loop()
@@ -1049,23 +1103,13 @@ private:
 
         bool changed = true;
         {
-          std::lock_guard<std::mutex> guard(lqr_gain_lock_);
-          if (ch == 'q') {
-            lqr_k1_ += lqr_control::K1_STEP;
+          if (ch == ' ') {
+            start_stop_request_.store(true);
+            changed = false;
+          } else if (ch == 'q') {
+            gain_scale_.store(std::min(2.0, gain_scale_.load() + lqr_control::GAIN_SCALE_STEP));
           } else if (ch == 'a') {
-            lqr_k1_ -= lqr_control::K1_STEP;
-          } else if (ch == 'w') {
-            lqr_k2_ += lqr_control::K2_STEP;
-          } else if (ch == 's') {
-            lqr_k2_ -= lqr_control::K2_STEP;
-          } else if (ch == 'e') {
-            lqr_k3_ += lqr_control::K3_STEP;
-          } else if (ch == 'd') {
-            lqr_k3_ -= lqr_control::K3_STEP;
-          } else if (ch == 'r') {
-            lqr_k4_ += lqr_control::K4_STEP;
-          } else if (ch == 'f') {
-            lqr_k4_ -= lqr_control::K4_STEP;
+            gain_scale_.store(std::max(0.3, gain_scale_.load() - lqr_control::GAIN_SCALE_STEP));
           } else if (ch == 'x') {
             RCLCPP_INFO(get_logger(), "Exit requested from keyboard");
             keyboard_stop_.store(true);
@@ -1089,37 +1133,11 @@ private:
     }
   }
 
-  double lqr_deadband(double x, double threshold)
+  void motors_off(const char * reason)
   {
-    if (std::abs(x) < threshold) {
-      return 0.0;
-    }
-    return x;
-  }
-
-  double lqr_min_command_filter(double x)
-  {
-    if (std::abs(x) < lqr_control::MIN_COMMAND_RAD) {
-      return 0.0;
-    }
-    return x;
-  }
-
-  std::tuple<double, double, double> lqr_limit_wheels(double w1, double w2, double w3)
-  {
-    const double max_w = std::max({std::abs(w1), std::abs(w2), std::abs(w3)});
-
-    if (max_w > lqr_control::MAX_W_RAD) {
-      const double scale = lqr_control::MAX_W_RAD / max_w;
-      w1 *= scale;
-      w2 *= scale;
-      w3 *= scale;
-
-      lqr_cmd_vel_x_ *= scale;
-      lqr_cmd_vel_y_ *= scale;
-    }
-
-    return {w1, w2, w3};
+    motors_on_.store(false);
+    wheel_ref_update({{0.0, 0.0, 0.0}});
+    RCLCPP_WARN(get_logger(), "MOTORS OFF: %s. Press SPACE to start again.", reason);
   }
 
   void lqr_control_loop()
@@ -1127,137 +1145,118 @@ private:
     const auto now = get_clock()->now();
     double dt = (now - lqr_last_time_).nanoseconds() * 1e-9;
     lqr_last_time_ = now;
-
     if (dt <= 0.0) {
       return;
     }
-
-    if (dt > 0.02) {
-      dt = 0.02;
-    }
-
-    double k1 = 0.0;
-    double k2 = 0.0;
-    double k3 = 0.0;
-    double k4 = 0.0;
-    {
-      std::lock_guard<std::mutex> guard(lqr_gain_lock_);
-      k1 = lqr_k1_;
-      k2 = lqr_k2_;
-      k3 = lqr_k3_;
-      k4 = lqr_k4_;
-    }
+    dt = std::min(dt, 0.02);
 
     double roll = 0.0;
     double pitch = 0.0;
     double roll_rate = 0.0;
     double pitch_rate = 0.0;
+    double imu_age = 0.0;
     {
       std::lock_guard<std::mutex> guard(imu_state_lock_);
       roll = imu_state_[0];
       pitch = imu_state_[1];
       roll_rate = imu_state_[2];
       pitch_rate = imu_state_[3];
+      imu_age = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - imu_stamp_).count();
     }
 
-    double pos_x_meas = 0.0;
-    double pos_y_meas = 0.0;
-    double vel_x_meas = 0.0;
-    double vel_y_meas = 0.0;
-    std::optional<double> pos_x_ref;
-    std::optional<double> pos_y_ref;
+    double x = 0.0;
+    double y = 0.0;
+    double vx = 0.0;
+    double vy = 0.0;
+    std::array<double, wheel_velocity::WHEEL_COUNT> measured{};
+    std::array<int, wheel_velocity::WHEEL_COUNT> pwm{};
     {
       std::lock_guard<std::mutex> guard(wheel_lock_);
-      pos_x_meas = lqr_pos_x_meas_;
-      pos_y_meas = lqr_pos_y_meas_;
-      vel_x_meas = lqr_vel_x_meas_;
-      vel_y_meas = lqr_vel_y_meas_;
-      pos_x_ref = lqr_pos_x_ref_;
-      pos_y_ref = lqr_pos_y_ref_;
+      x = lqr_pos_x_meas_;
+      y = lqr_pos_y_meas_;
+      vx = lqr_vel_x_meas_;
+      vy = lqr_vel_y_meas_;
+      measured = wheel_meas_vel_;
+      pwm = wheel_pwm_;
     }
 
-    const double theta_x = lqr_deadband(pitch, lqr_control::ANGLE_DEADBAND);
-    const double theta_y = lqr_deadband(roll, lqr_control::ANGLE_DEADBAND);
+    const double tilt = std::max(std::abs(pitch), std::abs(roll));
+    const bool imu_ok = imu_age < lqr_control::IMU_TIMEOUT_S;
 
-    const double theta_dot_x = lqr_deadband(pitch_rate, lqr_control::RATE_DEADBAND);
-    const double theta_dot_y = lqr_deadband(roll_rate, lqr_control::RATE_DEADBAND);
-
-    double px_fb = 0.0;
-    double py_fb = 0.0;
-    if (pos_x_ref.has_value() && pos_y_ref.has_value()) {
-      px_fb = lqr_deadband(pos_x_meas - pos_x_ref.value(), lqr_control::POSITION_DEADBAND);
-      py_fb = lqr_deadband(pos_y_meas - pos_y_ref.value(), lqr_control::POSITION_DEADBAND);
+    if (start_stop_request_.exchange(false)) {
+      if (motors_on_.load()) {
+        motors_off("stopped from keyboard");
+      } else if (!imu_ok || tilt > lqr_control::MAX_START_TILT) {
+        RCLCPP_WARN(
+          get_logger(), "Not started: hold it more upright (pitch=%.3f roll=%.3f)", pitch, roll);
+      } else {
+        axis_x_.start(x);
+        axis_y_.start(y);
+        wheel_ref_update({{0.0, 0.0, 0.0}});
+        motors_on_.store(true);
+        RCLCPP_INFO(get_logger(), "BALANCING: let go gently");
+      }
     }
 
-    const double vx_fb = lqr_deadband(vel_x_meas, lqr_control::VELOCITY_DEADBAND);
-    const double vy_fb = lqr_deadband(vel_y_meas, lqr_control::VELOCITY_DEADBAND);
-
-    const double ax = -(k1 * theta_x + k2 * theta_dot_x +
-      k3 * (lqr_control::POS_SIGN_X * px_fb) + k4 * (lqr_control::VEL_SIGN_X * vx_fb));
-
-    const double ay = -(k1 * theta_y + k2 * theta_dot_y +
-      k3 * (lqr_control::POS_SIGN_Y * py_fb) + k4 * (lqr_control::VEL_SIGN_Y * vy_fb));
-
-    lqr_cmd_vel_x_ += ax * dt;
-    lqr_cmd_vel_y_ += ay * dt;
-
-    if (
-      std::abs(px_fb) < lqr_control::POSITION_DEADBAND &&
-      std::abs(py_fb) < lqr_control::POSITION_DEADBAND &&
-      std::abs(vx_fb) < lqr_control::VELOCITY_DEADBAND &&
-      std::abs(vy_fb) < lqr_control::VELOCITY_DEADBAND &&
-      std::abs(theta_x) < lqr_control::ANGLE_DEADBAND &&
-      std::abs(theta_y) < lqr_control::ANGLE_DEADBAND &&
-      std::abs(theta_dot_x) < lqr_control::RATE_DEADBAND &&
-      std::abs(theta_dot_y) < lqr_control::RATE_DEADBAND)
-    {
-      lqr_cmd_vel_x_ = 0.0;
-      lqr_cmd_vel_y_ = 0.0;
+    if (motors_on_.load() && tilt > lqr_control::FALL_TILT) {
+      motors_off("tilted more than 20 degrees");
+    } else if (motors_on_.load() && !imu_ok) {
+      motors_off("no fresh IMU data");
     }
 
-    const double vx_r = lqr_control::SQRT2_2 * lqr_cmd_vel_x_ -
-      lqr_control::SQRT2_2 * lqr_cmd_vel_y_;
-    const double vy_r = lqr_control::SQRT2_2 * lqr_cmd_vel_x_ +
-      lqr_control::SQRT2_2 * lqr_cmd_vel_y_;
+    std::array<double, wheel_velocity::WHEEL_COUNT> refs{{0.0, 0.0, 0.0}};
+    if (motors_on_.load()) {
+      // x axis <-> pitch, y axis <-> roll
+      const auto k = scaled_gains();
+      const double cmd_x = axis_x_.step(k, pitch, pitch_rate, x, vx, dt);
+      const double cmd_y = axis_y_.step(k, roll, roll_rate, y, vy, dt);
 
-    const double V1 = -vy_r * std::cos(lqr_control::PI_VALUE / 4.0);
-    const double V2 = (-lqr_control::SQRT3_2 * vx_r + 0.5 * vy_r) *
-      std::cos(lqr_control::PI_VALUE / 4.0);
-    const double V3 = (lqr_control::SQRT3_2 * vx_r + 0.5 * vy_r) *
-      std::cos(lqr_control::PI_VALUE / 4.0);
+      const double c = lqr_control::SQRT2_2;
+      const double vx_r = c * cmd_x - c * cmd_y;
+      const double vy_r = c * cmd_x + c * cmd_y;
+      double w1 = -vy_r * c / lqr_control::r_k;
+      double w2 = (-lqr_control::SQRT3_2 * vx_r + 0.5 * vy_r) * c / lqr_control::r_k;
+      double w3 = (lqr_control::SQRT3_2 * vx_r + 0.5 * vy_r) * c / lqr_control::r_k;
 
-    double w1 = V1 / lqr_control::r_k;
-    double w2 = V2 / lqr_control::r_k;
-    double w3 = V3 / lqr_control::r_k;
+      const double max_w = std::max({std::abs(w1), std::abs(w2), std::abs(w3)});
+      if (max_w > lqr_control::MAX_W_RAD) {
+        const double scale = lqr_control::MAX_W_RAD / max_w;
+        w1 *= scale;
+        w2 *= scale;
+        w3 *= scale;
+        axis_x_.v_cmd *= scale;
+        axis_y_.v_cmd *= scale;
+      }
 
-    std::tie(w1, w2, w3) = lqr_limit_wheels(w1, w2, w3);
+      refs = {{-w3, -w2, -w1}};
+      wheel_ref_update(refs);
+    }
 
-    w1 = lqr_min_command_filter(w1);
-    w2 = lqr_min_command_filter(w2);
-    w3 = lqr_min_command_filter(w3);
-
-    std::array<double, wheel_velocity::WHEEL_COUNT> refs{{
-      static_cast<double>(-w3),
-      static_cast<double>(-w2),
-      static_cast<double>(-w1)}};
-
-    wheel_ref_update(refs);
-
-    lqr_msg_.data[0] = refs[0];
-    lqr_msg_.data[1] = refs[1];
-    lqr_msg_.data[2] = refs[2];
-
+    lqr_msg_.data = {refs[0], refs[1], refs[2]};
     if (publish_compat_topics_ && vel_pub_) {
       vel_pub_->publish(lqr_msg_);
     }
 
-    lqr_log_counter_ += 1;
-    if (lqr_log_counter_ >= 100) {
+    if (csv_.is_open()) {
+      csv_ << now.nanoseconds() << ',' << dt << ',' << (motors_on_.load() ? 1 : 0) << ','
+           << gain_scale_.load() << ',' << pitch << ',' << roll << ',' << pitch_rate << ','
+           << roll_rate << ',' << x << ',' << y << ',' << vx << ',' << vy << ','
+           << axis_x_.x_ref << ',' << axis_y_.x_ref << ',' << axis_x_.xi << ',' << axis_y_.xi << ','
+           << axis_x_.v_cmd << ',' << axis_y_.v_cmd << ','
+           << refs[0] << ',' << refs[1] << ',' << refs[2] << ','
+           << measured[0] << ',' << measured[1] << ',' << measured[2] << ','
+           << pwm[0] << ',' << pwm[1] << ',' << pwm[2] << '\n';
+      if (++csv_rows_ % 250 == 0) {
+        csv_.flush();
+      }
+    }
+
+    if (++lqr_log_counter_ >= 125) {
       lqr_log_counter_ = 0;
       RCLCPP_INFO(
-        get_logger(),
-        "pitch=%.4f roll=%.4f px_used=%.4f py_used=%.4f vx_meas=%.4f vy_meas=%.4f ax=%.4f ay=%.4f w1=%.2f w2=%.2f w3=%.2f",
-        pitch, roll, pos_x_meas, pos_y_meas, vel_x_meas, vel_y_meas, ax, ay, w1, w2, w3);
+        get_logger(), "%s pitch=%.3f roll=%.3f x=%.2f y=%.2f vx=%.2f vy=%.2f cmd=%.2f %.2f",
+        motors_on_.load() ? "ON " : "OFF", pitch, roll, x, y, vx, vy, axis_x_.v_cmd, axis_y_.v_cmd);
     }
   }
 
@@ -1321,28 +1320,23 @@ private:
   std::array<double, wheel_velocity::WHEEL_COUNT> wheel_ref_vel_{{0.0, 0.0, 0.0}};
   std::array<double, wheel_velocity::WHEEL_COUNT> wheel_meas_vel_{{0.0, 0.0, 0.0}};
   rclcpp::Time wheel_last_time_;
-  std::array<int, wheel_velocity::WHEEL_COUNT> wheel_last_direction_{{0, 0, 0}};
-  std::array<wheel_velocity::PIController, wheel_velocity::WHEEL_COUNT> wheel_pi_ctrl_{{
-    wheel_velocity::PIController(3.5, 23.0, 120.0),
-    wheel_velocity::PIController(3.5, 23.0, 120.0),
-    wheel_velocity::PIController(3.5, 23.0, 120.0)}};
+  std::array<lqr_core::Wheel, wheel_velocity::WHEEL_COUNT> wheel_ctrl_{};
+  std::array<int, wheel_velocity::WHEEL_COUNT> wheel_pwm_{{0, 0, 0}};
   std_msgs::msg::Int32MultiArray dir_msg_;
 
   double lqr_pos_x_meas_{0.0};
   double lqr_pos_y_meas_{0.0};
   double lqr_vel_x_meas_{0.0};
   double lqr_vel_y_meas_{0.0};
-  std::optional<double> lqr_pos_x_ref_;
-  std::optional<double> lqr_pos_y_ref_;
 
-  double lqr_cmd_vel_x_{0.0};
-  double lqr_cmd_vel_y_{0.0};
-
-  double lqr_k1_{lqr_control::K1};
-  double lqr_k2_{lqr_control::K2};
-  double lqr_k3_{lqr_control::K3};
-  double lqr_k4_{lqr_control::K4};
-  std::mutex lqr_gain_lock_;
+  lqr_core::Axis axis_x_;
+  lqr_core::Axis axis_y_;
+  std::atomic<double> gain_scale_{1.0};
+  std::atomic<bool> motors_on_{false};
+  std::atomic<bool> start_stop_request_{false};
+  std::chrono::steady_clock::time_point imu_stamp_{};
+  std::ofstream csv_;
+  uint64_t csv_rows_{0};
   rclcpp::Time lqr_last_time_;
   int lqr_log_counter_{0};
   std_msgs::msg::Float64MultiArray lqr_msg_;
