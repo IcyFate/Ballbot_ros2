@@ -61,8 +61,8 @@ constexpr double GYRO_LSB_TO_RAD_S = 0.00875 * PI_VALUE / 180.0;
 constexpr double ACC_LSB_TO_MS2 = 0.244e-3 * 9.80665;
 
 // Balance angle measured from the accelerometer in the balancing logs of 2026-12-28.
-constexpr double ROLL_OFFSET = 0.034;
-constexpr double PITCH_OFFSET = -0.020;
+constexpr double ROLL_OFFSET = 0.041;
+constexpr double PITCH_OFFSET = -0.010;
 // Gyro reading at rest, rad/s. Relearned whenever the robot stands still with the motors off.
 constexpr double GYRO_BIAS_X = 0.0093;
 constexpr double GYRO_BIAS_Y = -0.0018;
@@ -473,18 +473,19 @@ struct Axis
 // Signed wheel speed controller: feedforward from the identified motor + PI on the signed error.
 struct Wheel
 {
-  double kff{3.1};        // PWM per rad/s
-  double friction{42.0};  // PWM, friction measured in the logs is 35-55
-  double kp{25.0};        // PWM per rad/s of error
+  double kff{5.0};        // PWM per rad/s
+  double friction{38.0};  // PWM
+  double kacc{0.4};       // PWM per rad/s^2, the extra push to speed up in time (0.7 in the logs)
+  double kp{35.0};        // PWM per rad/s of error
   double ki{12.0};        // PWM per rad of error
   double integral{0.0};   // PWM
 
   void reset() {integral = 0.0;}
 
-  double step(double ref, double meas, double dt)
+  double step(double ref, double ref_rate, double meas, double dt)
   {
     const double err = ref - meas;
-    const double base = kff * ref + friction * std::tanh(ref / 1.0) + kp * err;
+    const double base = kff * ref + friction * std::tanh(ref / 1.0) + kacc * ref_rate + kp * err;
     const double next = std::clamp(integral + ki * err * dt, -80.0, 80.0);
     const double u = base + next;
     if (std::abs(u) < 255.0 || u * err < 0.0) {
@@ -728,7 +729,7 @@ public:
 
     log_thread_ = std::thread(&BallbotCombinedNode::log_loop, this);
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
-    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 9");
+    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 10");
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
     gamepad_thread_ = std::thread(&BallbotCombinedNode::gamepad_loop, this);
 
@@ -1115,9 +1116,16 @@ private:
     }
   }
 
-  void wheel_ref_update(const std::array<double, wheel_velocity::WHEEL_COUNT> & refs)
+  // dt is the time since the last update; without it the wheels get no speed-up push.
+  void wheel_ref_update(
+    const std::array<double, wheel_velocity::WHEEL_COUNT> & refs, double dt = 0.0)
   {
+    constexpr double RATE_MAX = lqr_core::ACCEL_MAX / lqr_control::r_k;
     std::lock_guard<std::mutex> guard(wheel_lock_);
+    for (size_t i = 0; i < refs.size(); ++i) {
+      wheel_ref_rate_[i] = dt > 0.0 ?
+        std::clamp((refs[i] - wheel_ref_vel_[i]) / dt, -RATE_MAX, RATE_MAX) : 0.0;
+    }
     wheel_ref_vel_ = refs;
   }
 
@@ -1232,7 +1240,7 @@ private:
         }
 
         const double meas = lqr_control::ENCODER_SIGN * wheel_meas_vel_[i];
-        const double u = wheel_ctrl_[i].step(wheel_ref_vel_[i], meas, dt);
+        const double u = wheel_ctrl_[i].step(wheel_ref_vel_[i], wheel_ref_rate_[i], meas, dt);
         const int direction = u > 0.0 ? 1 : (u < 0.0 ? -1 : 0);
 
         dir_out[i] = direction;
@@ -1824,7 +1832,7 @@ private:
       const double w_turn = (turn_ref_ + turn_extra_) * lqr_control::R_BALL * c / lqr_control::r_k;
 
       refs = {{-w3 + w_turn, -w2 + w_turn, -w1 + w_turn}};
-      wheel_ref_update(refs);
+      wheel_ref_update(refs, dt);
     }
 
     update_odometry(now, x, y, vx, vy, yaw_rate, dt);
@@ -1914,6 +1922,7 @@ private:
 
   std::mutex wheel_lock_;
   std::array<double, wheel_velocity::WHEEL_COUNT> wheel_ref_vel_{{0.0, 0.0, 0.0}};
+  std::array<double, wheel_velocity::WHEEL_COUNT> wheel_ref_rate_{{0.0, 0.0, 0.0}};
   std::array<double, wheel_velocity::WHEEL_COUNT> wheel_meas_vel_{{0.0, 0.0, 0.0}};
   rclcpp::Time wheel_last_time_;
   std::array<lqr_core::Wheel, wheel_velocity::WHEEL_COUNT> wheel_ctrl_{};
