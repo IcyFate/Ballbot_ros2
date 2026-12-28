@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <cstdlib>
 #include <deque>
@@ -573,14 +574,7 @@ public:
 
     wheel_stop_all();
 
-    const char * home = std::getenv("HOME");
-    const std::string csv_path =
-      std::string(home != nullptr ? home : "/tmp") + "/ballbot_lqr_telemetry.csv";
-    csv_.open(csv_path, std::ios::out | std::ios::trunc);
-    csv_ << "time_ns,dt_s,motors_on,gain_scale,pitch_rad,roll_rad,pitch_rate_rad_s,roll_rate_rad_s,"
-      "x_m,y_m,vx_mps,vy_mps,x_ref_m,y_ref_m,xi_x,xi_y,cmd_x,cmd_y,"
-      "w1_ref,w2_ref,w3_ref,w1_meas,w2_meas,w3_meas,w1_pwm,w2_pwm,w3_pwm\n";
-    RCLCPP_INFO(get_logger(), "Telemetry CSV: %s", csv_path.c_str());
+    open_log();
 
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
@@ -759,6 +753,11 @@ private:
       imu_state_[6] = data[6];
       imu_state_[7] = data[7];
       imu_stamp_ = std::chrono::steady_clock::now();
+      imu_count_++;
+      imu_acc_ = {{
+        std::atan2(-ax, std::sqrt(ay * ay + az * az)) + imu_filter::PITCH_OFFSET,
+        std::atan2(ay, az) + imu_filter::ROLL_OFFSET,
+        std::sqrt(ax * ax + ay * ay + az * az)}};
     }
 
     if (publish_compat_topics_ && imu_pub_) {
@@ -994,6 +993,7 @@ private:
           static_cast<double>(msg.data[wheel_velocity::WHEEL_STATE_ANGULAR_VEL_IDXS[i]]);
       }
 
+      wheel_distance_ = {{msg.data[3], msg.data[8], msg.data[13]}};
       const double s1_raw = static_cast<double>(msg.data[3]);
       const double s2_raw = static_cast<double>(msg.data[8]);
       const double s3_raw = static_cast<double>(msg.data[13]);
@@ -1133,11 +1133,42 @@ private:
     }
   }
 
+  // A new file for every start of the program, so a run is never overwritten.
+  void open_log()
+  {
+    const char * home = std::getenv("HOME");
+    const std::string folder = home != nullptr ? home : "/tmp";
+    char stamp[32] = "run";
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    if (::localtime_r(&now, &local) != nullptr) {
+      std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &local);
+    }
+    const std::string base = folder + "/LQR_run_" + stamp;
+    csv_path_ = base + ".csv";
+    for (int n = 2; ::access(csv_path_.c_str(), F_OK) == 0; ++n) {
+      csv_path_ = base + "_" + std::to_string(n) + ".csv";
+    }
+    csv_.open(csv_path_);
+    if (!csv_.is_open()) {
+      RCLCPP_ERROR(get_logger(), "CANNOT WRITE LOG: %s", csv_path_.c_str());
+      return;
+    }
+    csv_ << "time_ns,dt_s,motors_on,gain_scale,pitch_rad,roll_rad,pitch_rate_rad_s,roll_rate_rad_s,"
+      "x_m,y_m,vx_mps,vy_mps,x_ref_m,y_ref_m,xi_x,xi_y,cmd_x,cmd_y,"
+      "w1_ref,w2_ref,w3_ref,w1_meas,w2_meas,w3_meas,w1_pwm,w2_pwm,w3_pwm,"
+      "d1_m,d2_m,d3_m,imu_age_s,imu_count,acc_pitch_rad,acc_roll_rad,acc_norm\n";
+    csv_.flush();
+    RCLCPP_INFO(get_logger(), "LQR LOG: %s", csv_path_.c_str());
+  }
+
   void motors_off(const char * reason)
   {
     motors_on_.store(false);
     wheel_ref_update({{0.0, 0.0, 0.0}});
     RCLCPP_WARN(get_logger(), "MOTORS OFF: %s. Press SPACE to start again.", reason);
+    csv_flush_request_ = true;
+    RCLCPP_INFO(get_logger(), "LQR LOG saved: %s", csv_path_.c_str());
   }
 
   void lqr_control_loop()
@@ -1155,12 +1186,16 @@ private:
     double roll_rate = 0.0;
     double pitch_rate = 0.0;
     double imu_age = 0.0;
+    uint64_t imu_count = 0;
+    std::array<double, 3> acc{};
     {
       std::lock_guard<std::mutex> guard(imu_state_lock_);
       roll = imu_state_[0];
       pitch = imu_state_[1];
       roll_rate = imu_state_[2];
       pitch_rate = imu_state_[3];
+      imu_count = imu_count_;
+      acc = imu_acc_;
       imu_age = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - imu_stamp_).count();
     }
@@ -1171,6 +1206,7 @@ private:
     double vy = 0.0;
     std::array<double, wheel_velocity::WHEEL_COUNT> measured{};
     std::array<int, wheel_velocity::WHEEL_COUNT> pwm{};
+    std::array<double, wheel_velocity::WHEEL_COUNT> wheel_distance{};
     {
       std::lock_guard<std::mutex> guard(wheel_lock_);
       x = lqr_pos_x_meas_;
@@ -1179,6 +1215,7 @@ private:
       vy = lqr_vel_y_meas_;
       measured = wheel_meas_vel_;
       pwm = wheel_pwm_;
+      wheel_distance = wheel_distance_;
     }
 
     const double tilt = std::max(std::abs(pitch), std::abs(roll));
@@ -1246,8 +1283,11 @@ private:
            << axis_x_.v_cmd << ',' << axis_y_.v_cmd << ','
            << refs[0] << ',' << refs[1] << ',' << refs[2] << ','
            << measured[0] << ',' << measured[1] << ',' << measured[2] << ','
-           << pwm[0] << ',' << pwm[1] << ',' << pwm[2] << '\n';
-      if (++csv_rows_ % 250 == 0) {
+           << pwm[0] << ',' << pwm[1] << ',' << pwm[2] << ','
+           << wheel_distance[0] << ',' << wheel_distance[1] << ',' << wheel_distance[2] << ','
+           << imu_age << ',' << imu_count << ',' << acc[0] << ',' << acc[1] << ',' << acc[2] << '\n';
+      if (++csv_rows_ % 250 == 0 || csv_flush_request_) {
+        csv_flush_request_ = false;
         csv_.flush();
       }
     }
@@ -1336,7 +1376,12 @@ private:
   std::atomic<bool> start_stop_request_{false};
   std::chrono::steady_clock::time_point imu_stamp_{};
   std::ofstream csv_;
+  std::string csv_path_;
   uint64_t csv_rows_{0};
+  bool csv_flush_request_{false};
+  uint64_t imu_count_{0};
+  std::array<double, 3> imu_acc_{{0.0, 0.0, 0.0}};
+  std::array<double, wheel_velocity::WHEEL_COUNT> wheel_distance_{{0.0, 0.0, 0.0}};
   rclcpp::Time lqr_last_time_;
   int lqr_log_counter_{0};
   std_msgs::msg::Float64MultiArray lqr_msg_;
