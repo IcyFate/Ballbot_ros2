@@ -12,11 +12,14 @@
 #include <cstdlib>
 #include <deque>
 #include <fcntl.h>
+#include <filesystem>
 #include <functional>
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
+#include <linux/joystick.h>
 #include <memory>
 #include <mutex>
+#include <poll.h>
 #include <stdexcept>
 #include <string>
 #include <sys/ioctl.h>
@@ -440,6 +443,8 @@ struct Gains
 constexpr double X_ERR_MAX = 1.0;      // m, returns to the start place unless pushed further than this
 constexpr double TRIM_MAX = 0.10;      // rad, largest balance-angle error the integral may correct
 constexpr double V_MAX = 1.2;          // m/s
+constexpr double ACCEL_PER_LEAN = 5.0;  // m/s^2 of driving acceleration that 1 rad of lean gives
+constexpr double LEAD_MAX = 0.3;       // m, when driving the target waits if the robot is this far behind
 constexpr double ACCEL_MAX = 3.5;      // m/s^2, faster than this the wheels slip on the ball
 
 struct Axis
@@ -457,15 +462,23 @@ struct Axis
     x_ref = x_now;
   }
 
-  double step(const Gains & k, double theta, double theta_dot, double x, double v, double dt)
+  // v_ref is the wanted driving speed and a_ref its change; the target place moves with it.
+  double step(
+    const Gains & k, double theta, double theta_dot, double x, double v, double v_ref,
+    double a_ref, double dt)
   {
+    if ((x_ref - x) * v_ref < LEAD_MAX * std::abs(v_ref)) {
+      x_ref += v_ref * dt;
+    }
     x_ref = std::clamp(x_ref, x - X_ERR_MAX, x + X_ERR_MAX);
     const double ex = x - x_ref;
     if (k.i > 1e-9) {
       const double lim = TRIM_MAX * k.th / k.i;
       xi = std::clamp(xi + ex * dt, -lim, lim);
     }
-    accel = k.th * theta + k.thd * theta_dot + k.x * ex + k.v * v + k.c * v_cmd + k.i * xi;
+    // Speeding up by a_ref needs a lean of a_ref / ACCEL_PER_LEAN.
+    accel = a_ref + k.th * (theta - a_ref / ACCEL_PER_LEAN) + k.thd * theta_dot + k.x * ex + k.v * (v - v_ref) +
+      k.c * (v_cmd - v_ref) + k.i * xi;
     accel = std::clamp(accel, -ACCEL_MAX, ACCEL_MAX);
     v_cmd = std::clamp(v_cmd + accel * dt, -V_MAX, V_MAX);
     return v_cmd;
@@ -574,6 +587,77 @@ void restore_terminal(TerminalState & terminal)
 }
 }  // namespace lqr_control
 
+namespace gamepad
+{
+// PS4 controller, read directly from the Linux joystick device.
+constexpr double DRIVE_SPEED = 0.20;     // m/s with the stick fully pushed
+constexpr double DRIVE_ACCEL = 0.30;     // m/s^2, how gently the target starts and stops
+constexpr double FRONT_DEG = 0.0;        // direction of "forward"; find it with the D-pad
+constexpr double FRONT_STEP_DEG = 15.0;
+constexpr double DEADZONE = 0.12;
+constexpr double SIGNAL_TIMEOUT_S = 0.3;  // no motion-sensor data for this long: signal lost
+constexpr double SILENCE_TIMEOUT_S = 2.0;  // used only if the motion sensor cannot be read
+
+constexpr int AXIS_LEFT_X = 0;
+constexpr int AXIS_LEFT_Y = 1;
+constexpr int AXIS_DPAD_X = 6;
+constexpr int BUTTON_CIRCLE = 1;
+constexpr int BUTTON_L1 = 4;
+constexpr int BUTTON_R1 = 5;
+constexpr int BUTTON_OPTIONS = 9;
+
+// Opens the PS4 controller if it is connected. Returns -1 if not.
+inline int open_joystick(std::string & name)
+{
+  for (int i = 0; i < 4; ++i) {
+    const std::string path = "/dev/input/js" + std::to_string(i);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+      continue;
+    }
+    char text[128] = {};
+    if (::ioctl(fd, JSIOCGNAME(sizeof(text) - 1), text) >= 0) {
+      const std::string label(text);
+      if (label.find("Controller") == std::string::npos ||
+        label.find("Motion") != std::string::npos || label.find("Touchpad") != std::string::npos)
+      {
+        ::close(fd);
+        continue;
+      }
+    }
+    name = "js" + std::to_string(i);
+    return fd;
+  }
+  return -1;
+}
+
+// The motion sensors send data all the time, so silence there means the connection is lost.
+inline int open_motion_sensor(const std::string & js_name)
+{
+  namespace fs = std::filesystem;
+  std::error_code error;
+  const fs::path inputs = fs::path("/sys/class/input") / js_name / "device" / "device" / "input";
+  for (fs::directory_iterator it(inputs, error), end; !error && it != end; it.increment(error)) {
+    std::ifstream file(it->path() / "name");
+    std::string label;
+    std::getline(file, label);
+    if (label.find("Motion Sensors") == std::string::npos) {
+      continue;
+    }
+    std::error_code sub_error;
+    for (fs::directory_iterator sub(it->path(), sub_error); !sub_error && sub != end;
+      sub.increment(sub_error))
+    {
+      const std::string node = sub->path().filename().string();
+      if (node.rfind("event", 0) == 0) {
+        return ::open(("/dev/input/" + node).c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+      }
+    }
+  }
+  return -1;
+}
+}  // namespace gamepad
+
 class BallbotCombinedNode : public rclcpp::Node
 {
 public:
@@ -628,6 +712,7 @@ public:
 
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
+    gamepad_thread_ = std::thread(&BallbotCombinedNode::gamepad_loop, this);
 
     RCLCPP_INFO(get_logger(), "Combined ballbot node started");
     RCLCPP_INFO(
@@ -667,6 +752,9 @@ public:
     }
     if (keyboard_thread_.joinable()) {
       keyboard_thread_.join();
+    }
+    if (gamepad_thread_.joinable()) {
+      gamepad_thread_.join();
     }
 
     if (pi_ >= 0) {
@@ -1133,6 +1221,121 @@ private:
     return {g.th * s, g.thd * s, g.x * s, g.v * s, g.c * s, g.i * s};
   }
 
+  // Left stick with L1 or R1 held: drive. Options: start. Circle: motors off.
+  // D-pad left/right: turn the direction that counts as "forward".
+  void gamepad_loop()
+  {
+    using Clock = std::chrono::steady_clock;
+    const auto seconds_since = [](Clock::time_point t) {
+        return std::chrono::duration<double>(Clock::now() - t).count();
+      };
+    const auto stop_driving = [this]() {
+        drive_x_.store(0.0);
+        drive_y_.store(0.0);
+      };
+    double front_deg = gamepad::FRONT_DEG;
+
+    while (!keyboard_stop_.load() && rclcpp::ok()) {
+      std::string name;
+      const int fd = gamepad::open_joystick(name);
+      if (fd < 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        continue;
+      }
+      const int motion_fd = gamepad::open_motion_sensor(name);
+      RCLCPP_INFO(
+        get_logger(), "GAMEPAD connected (%s). Hold L1 or R1 and use the left stick.", name.c_str());
+      if (motion_fd < 0) {
+        RCLCPP_WARN(
+          get_logger(), "Gamepad signal check is limited: a lost signal is noticed after %.0f s.",
+          gamepad::SILENCE_TIMEOUT_S);
+      }
+
+      std::array<double, 8> axes{};
+      std::array<bool, 16> buttons{};
+      auto last_event = Clock::now();
+      auto last_motion = Clock::now();
+      bool connected = true;
+      bool signal_ok = true;
+      gamepad_connected_.store(true);
+
+      while (connected && !keyboard_stop_.load() && rclcpp::ok()) {
+        std::array<pollfd, 2> fds{{{fd, POLLIN, 0}, {motion_fd, POLLIN, 0}}};
+        ::poll(fds.data(), motion_fd >= 0 ? 2 : 1, 50);
+
+        if (motion_fd >= 0) {
+          std::array<char, 1536> dump{};
+          while (::read(motion_fd, dump.data(), dump.size()) > 0) {
+            last_motion = Clock::now();
+          }
+        }
+
+        js_event event{};
+        while (true) {
+          const ssize_t size = ::read(fd, &event, sizeof(event));
+          if (size != static_cast<ssize_t>(sizeof(event))) {
+            connected = size < 0 && (errno == EAGAIN || errno == EINTR);
+            break;
+          }
+          last_event = Clock::now();
+          const bool initial = (event.type & JS_EVENT_INIT) != 0;
+          const int type = event.type & ~JS_EVENT_INIT;
+          if (type == JS_EVENT_AXIS && event.number < axes.size()) {
+            axes[event.number] = event.value / 32767.0;
+            if (event.number == gamepad::AXIS_DPAD_X && !initial && event.value != 0) {
+              front_deg += event.value > 0 ? gamepad::FRONT_STEP_DEG : -gamepad::FRONT_STEP_DEG;
+              front_deg = std::remainder(front_deg, 360.0);
+              RCLCPP_INFO(get_logger(), "GAMEPAD forward direction: %.0f degrees", front_deg);
+            }
+          } else if (type == JS_EVENT_BUTTON && event.number < buttons.size() && !initial) {
+            buttons[event.number] = event.value != 0;
+            if (event.value != 0 && event.number == gamepad::BUTTON_CIRCLE) {
+              gamepad_stop_request_.store(true);
+            } else if (event.value != 0 && event.number == gamepad::BUTTON_OPTIONS) {
+              gamepad_start_request_.store(true);
+            }
+          }
+        }
+
+        const bool ok = motion_fd >= 0 ?
+          seconds_since(last_motion) < gamepad::SIGNAL_TIMEOUT_S :
+          seconds_since(last_event) < gamepad::SILENCE_TIMEOUT_S;
+        if (!ok && signal_ok && motion_fd >= 0) {
+          RCLCPP_WARN(get_logger(), "GAMEPAD signal lost: stopping and balancing in place");
+          buttons = {};  // L1 or R1 must be pressed again
+        }
+        signal_ok = ok;
+
+        double right = axes[gamepad::AXIS_LEFT_X];
+        double forward = -axes[gamepad::AXIS_LEFT_Y];
+        const double push = std::hypot(right, forward);
+        const bool enabled = buttons[gamepad::BUTTON_L1] || buttons[gamepad::BUTTON_R1];
+        if (!connected || !ok || !enabled || push < gamepad::DEADZONE) {
+          stop_driving();
+          continue;
+        }
+        const double strength =
+          (std::min(push, 1.0) - gamepad::DEADZONE) / (1.0 - gamepad::DEADZONE);
+        forward *= gamepad::DRIVE_SPEED * strength / push;
+        right *= gamepad::DRIVE_SPEED * strength / push;
+        const double angle = front_deg * M_PI / 180.0;
+        drive_x_.store(forward * std::cos(angle) - right * std::sin(angle));
+        drive_y_.store(forward * std::sin(angle) + right * std::cos(angle));
+      }
+
+      stop_driving();
+      gamepad_connected_.store(false);
+      ::close(fd);
+      if (motion_fd >= 0) {
+        ::close(motion_fd);
+      }
+      if (!keyboard_stop_.load() && rclcpp::ok()) {
+        RCLCPP_WARN(get_logger(), "GAMEPAD disconnected: balancing in place");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      }
+    }
+  }
+
   void keyboard_loop()
   {
     lqr_control::TerminalState terminal;
@@ -1217,7 +1420,8 @@ private:
     csv_ << "time_ns,dt_s,motors_on,gain_scale,pitch_rad,roll_rad,pitch_rate_rad_s,roll_rate_rad_s,"
       "x_m,y_m,vx_mps,vy_mps,x_ref_m,y_ref_m,xi_x,xi_y,cmd_x,cmd_y,"
       "w1_ref,w2_ref,w3_ref,w1_meas,w2_meas,w3_meas,w1_pwm,w2_pwm,w3_pwm,"
-      "d1_m,d2_m,d3_m,imu_age_s,imu_count,acc_pitch_rad,acc_roll_rad,acc_norm\n";
+      "d1_m,d2_m,d3_m,imu_age_s,imu_count,acc_pitch_rad,acc_roll_rad,acc_norm,"
+      "vref_x_mps,vref_y_mps,gamepad\n";
     csv_.flush();
     RCLCPP_INFO(get_logger(), "LQR LOG: %s", csv_path_.c_str());
   }
@@ -1281,7 +1485,14 @@ private:
     const double tilt = std::max(std::abs(pitch), std::abs(roll));
     const bool imu_ok = imu_age < lqr_control::IMU_TIMEOUT_S;
 
-    if (start_stop_request_.exchange(false)) {
+    const bool pad_start = gamepad_start_request_.exchange(false);
+    const bool pad_stop = gamepad_stop_request_.exchange(false);
+    const bool key_toggle = start_stop_request_.exchange(false);
+    if (pad_stop) {
+      if (motors_on_.load()) {
+        motors_off("stopped from gamepad");
+      }
+    } else if (key_toggle || (pad_start && !motors_on_.load())) {
       if (motors_on_.load()) {
         motors_off("stopped from keyboard");
       } else if (!imu_ok || tilt > lqr_control::MAX_START_TILT) {
@@ -1290,6 +1501,8 @@ private:
       } else {
         axis_x_.start(x);
         axis_y_.start(y);
+        v_ref_x_ = 0.0;
+        v_ref_y_ = 0.0;
         wheel_ref_update({{0.0, 0.0, 0.0}});
         motors_on_.store(true);
         RCLCPP_INFO(get_logger(), "BALANCING: let go gently");
@@ -1313,8 +1526,20 @@ private:
       const double tilt_y = imu_s * pitch + imu_c * roll;
       const double tilt_rate_x = imu_c * pitch_rate - imu_s * roll_rate;
       const double tilt_rate_y = imu_s * pitch_rate + imu_c * roll_rate;
-      const double cmd_x = axis_x_.step(k, tilt_x, tilt_rate_x, x, vx, dt);
-      const double cmd_y = axis_y_.step(k, tilt_y, tilt_rate_y, y, vy, dt);
+
+      // Bring the driving speed gently to what the gamepad asks for.
+      const double dvx = drive_x_.load() - v_ref_x_;
+      const double dvy = drive_y_.load() - v_ref_y_;
+      const double change = std::hypot(dvx, dvy);
+      const double max_change = gamepad::DRIVE_ACCEL * dt;
+      const double part = change > max_change ? max_change / change : 1.0;
+      v_ref_x_ += part * dvx;
+      v_ref_y_ += part * dvy;
+      const double a_ref_x = part * dvx / dt;
+      const double a_ref_y = part * dvy / dt;
+
+      const double cmd_x = axis_x_.step(k, tilt_x, tilt_rate_x, x, vx, v_ref_x_, a_ref_x, dt);
+      const double cmd_y = axis_y_.step(k, tilt_y, tilt_rate_y, y, vy, v_ref_y_, a_ref_y, dt);
 
       const double c = lqr_control::SQRT2_2;
       const double vx_r = c * cmd_x - c * cmd_y;
@@ -1352,7 +1577,8 @@ private:
            << measured[0] << ',' << measured[1] << ',' << measured[2] << ','
            << pwm[0] << ',' << pwm[1] << ',' << pwm[2] << ','
            << wheel_distance[0] << ',' << wheel_distance[1] << ',' << wheel_distance[2] << ','
-           << imu_age << ',' << imu_count << ',' << acc[0] << ',' << acc[1] << ',' << acc[2] << '\n';
+           << imu_age << ',' << imu_count << ',' << acc[0] << ',' << acc[1] << ',' << acc[2] << ','
+           << v_ref_x_ << ',' << v_ref_y_ << ',' << (gamepad_connected_.load() ? 1 : 0) << '\n';
       if (++csv_rows_ % 250 == 0 || csv_flush_request_) {
         csv_flush_request_ = false;
         csv_.flush();
@@ -1455,6 +1681,14 @@ private:
 
   std::atomic<bool> keyboard_stop_{false};
   std::thread keyboard_thread_;
+  std::thread gamepad_thread_;
+  std::atomic<bool> gamepad_connected_{false};
+  std::atomic<bool> gamepad_start_request_{false};
+  std::atomic<bool> gamepad_stop_request_{false};
+  std::atomic<double> drive_x_{0.0};
+  std::atomic<double> drive_y_{0.0};
+  double v_ref_x_{0.0};
+  double v_ref_y_{0.0};
 };
 
 int main(int argc, char ** argv)
