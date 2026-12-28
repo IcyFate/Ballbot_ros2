@@ -61,8 +61,8 @@ constexpr double GYRO_LSB_TO_RAD_S = 0.00875 * PI_VALUE / 180.0;
 constexpr double ACC_LSB_TO_MS2 = 0.244e-3 * 9.80665;
 
 // Balance angle measured from the accelerometer in the balancing logs of 2026-12-28.
-constexpr double ROLL_OFFSET = 0.038;
-constexpr double PITCH_OFFSET = -0.039;
+constexpr double ROLL_OFFSET = 0.034;
+constexpr double PITCH_OFFSET = -0.020;
 // Gyro reading at rest, rad/s. Relearned whenever the robot stands still with the motors off.
 constexpr double GYRO_BIAS_X = 0.0093;
 constexpr double GYRO_BIAS_Y = -0.0018;
@@ -428,7 +428,7 @@ struct Gains
 constexpr double X_ERR_MAX = 1.0;      // m, returns to the start place unless pushed further than this
 constexpr double TRIM_MAX = 0.10;      // rad, largest balance-angle error the integral may correct
 constexpr double V_MAX = 1.4;          // m/s
-constexpr double ACCEL_PER_LEAN = 8.5;  // m/s^2 of driving acceleration that 1 rad of lean gives
+constexpr double ACCEL_PER_LEAN = 9.0;  // m/s^2 of driving acceleration that 1 rad of lean gives
 constexpr double LEAD_MAX = 0.3;       // m, when driving the target waits if the robot is this far behind
 constexpr double ACCEL_MAX = 3.5;      // m/s^2, faster than this the wheels slip on the ball
 
@@ -501,9 +501,10 @@ namespace lqr_control
 constexpr double r_k = 0.0425;
 
 // Feedback gains found in simulation matched to the driving logs of 2026-12-28. A larger v gain
-// or smaller v_cmd gain makes the robot swing back and forth after stopping.
+// or smaller v_cmd gain makes the robot swing back and forth after stopping. A larger
+// theta_dot gain makes it shake 2-4 times per second.
 //                              theta theta_dot x     v     v_cmd  integral(x)
-constexpr lqr_core::Gains GAINS{18.5, 7.2, 0.9, 3.7, -1.9, 0.08};
+constexpr lqr_core::Gains GAINS{15.5, 5.8, 0.5, 3.4, -2.1, 0.08};
 constexpr double GAIN_SCALE_STEP = 0.1;
 
 constexpr double MAX_START_TILT = 0.15;  // rad
@@ -578,8 +579,8 @@ namespace gamepad
 // PS4 controller, read directly from the Linux joystick device.
 constexpr double DRIVE_SPEED = 0.55;     // m/s with the stick fully pushed
 constexpr double DRIVE_ACCEL = 0.5;      // m/s^2, how gently it speeds up
-constexpr double STOP_ACCEL = 0.5;       // m/s^2, how gently it stops
-constexpr double DRIVE_LEAD = 0.12;      // m, while driving the target stays this close to the robot
+constexpr double STOP_ACCEL = 0.6;       // m/s^2, how gently it stops
+constexpr double DRIVE_LEAD = 0.11;      // m, while driving the target stays this close to the robot
 constexpr double DRIVE_SMOOTH_S = 0.15;  // s, softens the start and the end of speeding up
 constexpr double TURN_SPEED = 1.0;       // rad/s with the right stick fully pushed
 constexpr double TURN_ACCEL = 3.0;       // rad/s^2
@@ -727,7 +728,7 @@ public:
 
     log_thread_ = std::thread(&BallbotCombinedNode::log_loop, this);
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
-    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 8");
+    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 9");
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
     gamepad_thread_ = std::thread(&BallbotCombinedNode::gamepad_loop, this);
 
