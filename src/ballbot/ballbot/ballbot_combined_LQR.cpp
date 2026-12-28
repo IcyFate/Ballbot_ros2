@@ -313,6 +313,10 @@ constexpr double HIGH_SPEED_THRESHOLD = 20.0;
 constexpr double DT_ACCUM_MIN = 0.05;
 constexpr double STOP_TIMEOUT = 0.1;
 
+// The measured speed may differ this much from the counted ticks of the last SPEED_CHECK_S.
+constexpr double SPEED_CHECK_S = 0.02;
+constexpr double SPEED_CHECK_MAX = 3.0;  // rad/s
+
 double median(std::deque<double> values)
 {
   std::sort(values.begin(), values.end());
@@ -730,7 +734,7 @@ public:
 
     log_thread_ = std::thread(&BallbotCombinedNode::log_loop, this);
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
-    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 12");
+    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 13");
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
     gamepad_thread_ = std::thread(&BallbotCombinedNode::gamepad_loop, this);
 
@@ -999,6 +1003,15 @@ private:
     const uint32_t dt_us = encoder_odom::tick_diff(encoder_last_edge_tick_us_[motor_idx], tick);
     encoder_last_edge_tick_us_[motor_idx] = tick;
 
+    // The time between a step forward and a step back is not a speed. A flickering signal does
+    // this very fast and would look like a very fast wheel.
+    if (step != encoder_last_step_[motor_idx]) {
+      encoder_last_step_[motor_idx] = step;
+      encoder_period_hist_[motor_idx].clear();
+      encoder_period_ema_init_[motor_idx] = false;
+      return;
+    }
+
     if (dt_us == 0) {
       return;
     }
@@ -1045,6 +1058,25 @@ private:
       ticks = encoder_position_ticks_;
       omega = encoder_omega_filtered_;
       last_edge_time = encoder_last_edge_time_;
+    }
+
+    // Throw away false speeds: the counted ticks show how fast the wheels can really be.
+    encoder_check_.push_back({now, ticks});
+    while (encoder_check_.size() > 2 &&
+      std::chrono::duration<double>(now - encoder_check_[1].first).count() >=
+      encoder_odom::SPEED_CHECK_S)
+    {
+      encoder_check_.pop_front();
+    }
+    const double check_s =
+      std::chrono::duration<double>(now - encoder_check_.front().first).count();
+    if (check_s >= 0.5 * encoder_odom::SPEED_CHECK_S) {
+      for (size_t i = 0; i < 3; ++i) {
+        const double counted = (ticks[i] - encoder_check_.front().second[i]) /
+          encoder_ticks_per_rev_ * encoder_odom::TWO_PI / check_s;
+        omega[i] = std::clamp(
+          omega[i], counted - encoder_odom::SPEED_CHECK_MAX, counted + encoder_odom::SPEED_CHECK_MAX);
+      }
     }
 
     const auto omega_before_loop = omega;
@@ -1916,6 +1948,9 @@ private:
   std::array<bool, 3> encoder_last_edge_tick_valid_{{false, false, false}};
   std::array<std::chrono::steady_clock::time_point, 3> encoder_last_edge_time_{};
   std::array<std::deque<double>, 3> encoder_period_hist_{};
+  std::array<int, 3> encoder_last_step_{{0, 0, 0}};
+  std::deque<std::pair<std::chrono::steady_clock::time_point, std::array<int64_t, 3>>>
+  encoder_check_{};
   std::array<double, 3> encoder_period_ema_{{0.0, 0.0, 0.0}};
   std::array<bool, 3> encoder_period_ema_init_{{false, false, false}};
   std::array<int64_t, 3> encoder_prev_ticks_{{0, 0, 0}};
