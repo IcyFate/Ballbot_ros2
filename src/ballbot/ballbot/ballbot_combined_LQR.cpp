@@ -739,11 +739,10 @@ public:
 
     wheel_stop_all();
 
-    open_log();
 
     log_thread_ = std::thread(&BallbotCombinedNode::log_loop, this);
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
-    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 15");
+    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 16");
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
     gamepad_thread_ = std::thread(&BallbotCombinedNode::gamepad_loop, this);
 
@@ -1632,11 +1631,45 @@ private:
     }
   }
 
-  // A new file for every start of the program, so a run is never overwritten.
+  // Deletes the oldest logs, so that KEEP_LOGS are left together with the new one. Only files
+  // named like LQR_run_20261228_194810.csv are touched.
+  void delete_old_logs(const std::string & folder)
+  {
+    namespace fs = std::filesystem;
+    std::vector<std::pair<fs::file_time_type, fs::path>> logs;
+    std::error_code error;
+    for (fs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+      const std::string name = it->path().filename().string();
+      const bool is_log = name.size() >= 27 && name.compare(0, 8, "LQR_run_") == 0 &&
+        name.compare(name.size() - 4, 4, ".csv") == 0 &&
+        name.find_first_not_of("0123456789_", 8) == name.size() - 4;
+      std::error_code file_error;
+      if (!is_log || !fs::is_regular_file(it->symlink_status(file_error))) {
+        continue;
+      }
+      // A file with only the header line has no ride in it, so it counts as the oldest.
+      const bool empty = fs::file_size(it->path(), file_error) < 1000;
+      const auto time = fs::last_write_time(it->path(), file_error);
+      if (!file_error) {
+        logs.emplace_back(empty ? fs::file_time_type::min() : time, it->path());
+      }
+    }
+    std::sort(logs.rbegin(), logs.rend());
+    for (size_t i = KEEP_LOGS - 1; i < logs.size(); ++i) {
+      std::error_code file_error;
+      if (fs::remove(logs[i].second, file_error)) {
+        RCLCPP_INFO(get_logger(), "Old log deleted: %s", logs[i].second.c_str());
+      }
+    }
+  }
+
+  // A new file for every start of the program, so a run is never overwritten. It is made when the
+  // motors start for the first time, so switching the robot on without a ride leaves no file.
   void open_log()
   {
     const char * home = std::getenv("HOME");
     const std::string folder = home != nullptr ? home : "/tmp";
+    delete_old_logs(folder);
     char stamp[32] = "run";
     const std::time_t now = std::time(nullptr);
     std::tm local{};
@@ -1698,6 +1731,10 @@ private:
           RCLCPP_INFO(get_logger(), "%s", message.second.c_str());
         }
       }
+      if (!rows.empty() && !log_opened_) {
+        log_opened_ = true;
+        open_log();
+      }
       if (csv_.is_open()) {
         csv_.write(rows.data(), static_cast<std::streamsize>(rows.size()));
         const auto now = std::chrono::steady_clock::now();
@@ -1717,7 +1754,6 @@ private:
     motors_on_.store(false);
     wheel_ref_update({{0.0, 0.0, 0.0}});
     say(true, "MOTORS OFF: %s. Press Options or SPACE to start again.", reason);
-    say(false, "LQR LOG: %s", csv_path_.c_str());
   }
 
   void lqr_control_loop()
@@ -2031,7 +2067,9 @@ private:
   std::atomic<double> front_deg_{gamepad::FRONT_DEG};
   std::chrono::steady_clock::time_point imu_stamp_{};
   std::ofstream csv_;
+  static constexpr size_t KEEP_LOGS = 2;  // the newest ones, with the current one
   std::string csv_path_;
+  bool log_opened_{false};
   std::ostringstream csv_row_;
   double log_time_left_{0.0};
   std::mutex log_lock_;
