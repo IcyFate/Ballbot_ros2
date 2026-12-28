@@ -392,6 +392,7 @@ struct Gains
 constexpr double X_ERR_MAX = 0.25;     // m, a robot pushed further than this holds the new place
 constexpr double TRIM_MAX = 0.10;      // rad, largest balance-angle error the integral may correct
 constexpr double V_MAX = 1.2;          // m/s
+constexpr double ACCEL_MAX = 4.0;      // m/s^2, faster than this the wheels slip on the ball
 
 struct Axis
 {
@@ -417,6 +418,7 @@ struct Axis
       xi = std::clamp(xi + ex * dt, -lim, lim);
     }
     accel = k.th * theta + k.thd * theta_dot + k.x * ex + k.v * v + k.c * v_cmd + k.i * xi;
+    accel = std::clamp(accel, -ACCEL_MAX, ACCEL_MAX);
     v_cmd = std::clamp(v_cmd + accel * dt, -V_MAX, V_MAX);
     return v_cmd;
   }
@@ -427,7 +429,7 @@ struct Wheel
 {
   double kff{3.1};        // PWM per rad/s
   double friction{45.0};  // PWM, a bit less than the ~60 identified, so it never over-compensates
-  double kp{12.0};        // PWM per rad/s of error
+  double kp{20.0};        // PWM per rad/s of error
   double ki{40.0};        // PWM per rad of error
   double integral{0.0};   // PWM
 
@@ -452,9 +454,10 @@ namespace lqr_control
 {
 constexpr double r_k = 0.0425;
 
-// LQR gains computed for the motors identified from ballbot_pid_telemetry.csv.
-//                              theta  theta_dot  x     v     v_cmd  integral(x)
-constexpr lqr_core::Gains GAINS{81.5, 15.8, 11.0, 26.1, -12.8, 2.6};
+// Feedback gains found in simulation with the measured masses and the loose wheel-ball contact
+// (about 55 ms from wheel motion to body reaction) seen in ballbot_pid_telemetry.csv.
+//                              theta  theta_dot  x    v    v_cmd  integral(x)
+constexpr lqr_core::Gains GAINS{13.0, 13.0, 1.1, 5.0, -2.4, 0.04};
 constexpr double GAIN_SCALE_STEP = 0.1;
 
 constexpr double MAX_START_TILT = 0.15;  // rad
@@ -1002,13 +1005,17 @@ private:
       const double u2_raw = static_cast<double>(msg.data[10]);
       const double u3_raw = static_cast<double>(msg.data[15]);
 
-      const double s1 = s3_raw;
-      const double s2 = s2_raw;
-      const double s3 = s1_raw;
+      // All three wheels turning together only twists the robot on the ball; it is not motion.
+      const double s_twist = (s1_raw + s2_raw + s3_raw) / 3.0;
+      const double u_twist = (u1_raw + u2_raw + u3_raw) / 3.0;
 
-      const double u1 = u3_raw;
-      const double u2 = u2_raw;
-      const double u3 = u1_raw;
+      const double s1 = s3_raw - s_twist;
+      const double s2 = s2_raw - s_twist;
+      const double s3 = s1_raw - s_twist;
+
+      const double u1 = u3_raw - u_twist;
+      const double u2 = u2_raw - u_twist;
+      const double u3 = u1_raw - u_twist;
 
       const double c = lqr_control::SQRT2_2;
 
@@ -1062,7 +1069,7 @@ private:
   {
     const auto k = scaled_gains();
     RCLCPP_INFO(
-      get_logger(), "gains x%.1f: th=%.1f thd=%.1f x=%.1f v=%.1f v_cmd=%.1f i=%.2f",
+      get_logger(), "gains x%.1f: th=%.1f thd=%.1f x=%.2f v=%.1f v_cmd=%.1f i=%.3f",
       gain_scale_.load(), k.th, k.thd, k.x, k.v, k.c, k.i);
   }
 
