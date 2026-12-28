@@ -594,7 +594,7 @@ constexpr double DRIVE_SPEED = 0.20;     // m/s with the stick fully pushed
 constexpr double DRIVE_ACCEL = 0.30;     // m/s^2, how gently the target starts and stops
 constexpr double FRONT_DEG = 0.0;        // direction of "forward"; find it with the D-pad
 constexpr double FRONT_STEP_DEG = 15.0;
-constexpr double DEADZONE = 0.12;
+constexpr double DEADZONE = 0.15;
 constexpr double SIGNAL_TIMEOUT_S = 0.3;  // no motion-sensor data for this long: signal lost
 constexpr double SILENCE_TIMEOUT_S = 2.0;  // used only if the motion sensor cannot be read
 
@@ -602,8 +602,6 @@ constexpr int AXIS_LEFT_X = 0;
 constexpr int AXIS_LEFT_Y = 1;
 constexpr int AXIS_DPAD_X = 6;
 constexpr int BUTTON_CIRCLE = 1;
-constexpr int BUTTON_L1 = 4;
-constexpr int BUTTON_R1 = 5;
 constexpr int BUTTON_OPTIONS = 9;
 
 // Opens the PS4 controller if it is connected. Returns -1 if not.
@@ -711,6 +709,7 @@ public:
     open_log();
 
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
+    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 2");
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
     gamepad_thread_ = std::thread(&BallbotCombinedNode::gamepad_loop, this);
 
@@ -721,8 +720,9 @@ public:
       publish_compat_topics_ ? "true" : "false");
     RCLCPP_INFO(
       get_logger(),
-      "MOTORS OFF. Hold the robot upright on the ball and press SPACE to start.");
-    RCLCPP_INFO(get_logger(), "Keys: SPACE -> start/stop, q/a -> all gains +/-10%%, x -> exit");
+      "MOTORS OFF. Hold the robot upright on the ball and press SPACE or Options to start.");
+    RCLCPP_INFO(get_logger(), "Keys: SPACE -> start, q/a -> all gains +/-10%%, x -> exit");
+    RCLCPP_INFO(get_logger(), "PS4: Options -> start, left stick -> drive, Circle -> motors off");
     lqr_print_status();
   }
 
@@ -1221,7 +1221,7 @@ private:
     return {g.th * s, g.thd * s, g.x * s, g.v * s, g.c * s, g.i * s};
   }
 
-  // Left stick with L1 or R1 held: drive. Options: start. Circle: motors off.
+  // Left stick: drive. Options: start. Circle: motors off.
   // D-pad left/right: turn the direction that counts as "forward".
   void gamepad_loop()
   {
@@ -1244,7 +1244,7 @@ private:
       }
       const int motion_fd = gamepad::open_motion_sensor(name);
       RCLCPP_INFO(
-        get_logger(), "GAMEPAD connected (%s). Hold L1 or R1 and use the left stick.", name.c_str());
+        get_logger(), "GAMEPAD connected (%s). Drive with the left stick.", name.c_str());
       if (motion_fd < 0) {
         RCLCPP_WARN(
           get_logger(), "Gamepad signal check is limited: a lost signal is noticed after %.0f s.",
@@ -1252,7 +1252,7 @@ private:
       }
 
       std::array<double, 8> axes{};
-      std::array<bool, 16> buttons{};
+      bool stick_ready = false;  // the stick must be in the middle once before it can drive
       auto last_event = Clock::now();
       auto last_motion = Clock::now();
       bool connected = true;
@@ -1287,12 +1287,11 @@ private:
               front_deg = std::remainder(front_deg, 360.0);
               RCLCPP_INFO(get_logger(), "GAMEPAD forward direction: %.0f degrees", front_deg);
             }
-          } else if (type == JS_EVENT_BUTTON && event.number < buttons.size() && !initial) {
-            buttons[event.number] = event.value != 0;
-            if (event.value != 0 && event.number == gamepad::BUTTON_CIRCLE) {
+          } else if (type == JS_EVENT_BUTTON && !initial && event.value != 0) {
+            if (event.number == gamepad::BUTTON_CIRCLE) {
               gamepad_stop_request_.store(true);
-            } else if (event.value != 0 && event.number == gamepad::BUTTON_OPTIONS) {
-              gamepad_start_request_.store(true);
+            } else if (event.number == gamepad::BUTTON_OPTIONS) {
+              start_request_.store(true);
             }
           }
         }
@@ -1302,15 +1301,17 @@ private:
           seconds_since(last_event) < gamepad::SILENCE_TIMEOUT_S;
         if (!ok && signal_ok && motion_fd >= 0) {
           RCLCPP_WARN(get_logger(), "GAMEPAD signal lost: stopping and balancing in place");
-          buttons = {};  // L1 or R1 must be pressed again
+          stick_ready = false;
         }
         signal_ok = ok;
 
         double right = axes[gamepad::AXIS_LEFT_X];
         double forward = -axes[gamepad::AXIS_LEFT_Y];
         const double push = std::hypot(right, forward);
-        const bool enabled = buttons[gamepad::BUTTON_L1] || buttons[gamepad::BUTTON_R1];
-        if (!connected || !ok || !enabled || push < gamepad::DEADZONE) {
+        if (push < gamepad::DEADZONE) {
+          stick_ready = true;
+        }
+        if (!connected || !ok || !stick_ready || push < gamepad::DEADZONE) {
           stop_driving();
           continue;
         }
@@ -1367,7 +1368,7 @@ private:
         bool changed = true;
         {
           if (ch == ' ') {
-            start_stop_request_.store(true);
+            start_request_.store(true);
             changed = false;
           } else if (ch == 'q') {
             gain_scale_.store(std::min(2.0, gain_scale_.load() + lqr_control::GAIN_SCALE_STEP));
@@ -1485,17 +1486,14 @@ private:
     const double tilt = std::max(std::abs(pitch), std::abs(roll));
     const bool imu_ok = imu_age < lqr_control::IMU_TIMEOUT_S;
 
-    const bool pad_start = gamepad_start_request_.exchange(false);
-    const bool pad_stop = gamepad_stop_request_.exchange(false);
-    const bool key_toggle = start_stop_request_.exchange(false);
-    if (pad_stop) {
+    // SPACE and Options only start. Circle, x and Ctrl+C stop.
+    const bool start_request = start_request_.exchange(false);
+    if (gamepad_stop_request_.exchange(false)) {
       if (motors_on_.load()) {
         motors_off("stopped from gamepad");
       }
-    } else if (key_toggle || (pad_start && !motors_on_.load())) {
-      if (motors_on_.load()) {
-        motors_off("stopped from keyboard");
-      } else if (!imu_ok || tilt > lqr_control::MAX_START_TILT) {
+    } else if (start_request && !motors_on_.load()) {
+      if (!imu_ok || tilt > lqr_control::MAX_START_TILT) {
         RCLCPP_WARN(
           get_logger(), "Not started: hold it more upright (pitch=%.3f roll=%.3f)", pitch, roll);
       } else {
@@ -1588,8 +1586,9 @@ private:
     if (++lqr_log_counter_ >= 125) {
       lqr_log_counter_ = 0;
       RCLCPP_INFO(
-        get_logger(), "%s pitch=%.3f roll=%.3f x=%.2f y=%.2f vx=%.2f vy=%.2f cmd=%.2f %.2f",
-        motors_on_.load() ? "ON " : "OFF", pitch, roll, x, y, vx, vy, axis_x_.v_cmd, axis_y_.v_cmd);
+        get_logger(), "%s pitch=%.3f roll=%.3f x=%.2f y=%.2f vx=%.2f vy=%.2f cmd=%.2f %.2f pad=%s",
+        motors_on_.load() ? "ON " : "OFF", pitch, roll, x, y, vx, vy, axis_x_.v_cmd, axis_y_.v_cmd,
+        gamepad_connected_.load() ? "yes" : "NO");
     }
   }
 
@@ -1666,7 +1665,7 @@ private:
   lqr_core::Axis axis_y_;
   std::atomic<double> gain_scale_{1.0};
   std::atomic<bool> motors_on_{false};
-  std::atomic<bool> start_stop_request_{false};
+  std::atomic<bool> start_request_{false};
   std::chrono::steady_clock::time_point imu_stamp_{};
   std::ofstream csv_;
   std::string csv_path_;
@@ -1683,7 +1682,6 @@ private:
   std::thread keyboard_thread_;
   std::thread gamepad_thread_;
   std::atomic<bool> gamepad_connected_{false};
-  std::atomic<bool> gamepad_start_request_{false};
   std::atomic<bool> gamepad_stop_request_{false};
   std::atomic<double> drive_x_{0.0};
   std::atomic<double> drive_y_{0.0};
