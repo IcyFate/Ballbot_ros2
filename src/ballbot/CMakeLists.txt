@@ -12,6 +12,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(tf2_ros REQUIRED)
 find_package(Threads REQUIRED)
 
 find_path(PIGPIO_INCLUDE_DIR pigpiod_if2.h)
@@ -56,6 +59,7 @@ add_ballbot_node(main_controller_PID main_controller_PID.cpp)
 add_ballbot_pigpio_node(ballbot_combined ballbot_combined.cpp)
 add_ballbot_node(main_controller main_controller.cpp)
 add_ballbot_pigpio_node(ballbot_combined_LQR ballbot_combined_LQR.cpp)
+ament_target_dependencies(ballbot_combined_LQR geometry_msgs nav_msgs tf2_ros)
 
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 

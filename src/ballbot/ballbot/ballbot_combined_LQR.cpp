@@ -32,10 +32,14 @@
 
 #include <pigpiod_if2.h>
 
+#include "geometry_msgs/msg/transform_stamped.hpp"
+#include "geometry_msgs/msg/twist.hpp"
+#include "nav_msgs/msg/odometry.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/float64.hpp"
 #include "std_msgs/msg/float64_multi_array.hpp"
 #include "std_msgs/msg/int32_multi_array.hpp"
+#include "tf2_ros/transform_broadcaster.h"
 
 namespace imu_filter
 {
@@ -585,6 +589,8 @@ constexpr double DEADZONE = 0.15;
 constexpr double SIGNAL_TIMEOUT_S = 0.3;  // no motion-sensor data for this long: signal lost
 constexpr double SILENCE_TIMEOUT_S = 2.0;  // used only if the motion sensor cannot be read
 
+constexpr double TOGGLE_PAUSE_S = 0.5;  // a second press of Options sooner than this is ignored
+
 constexpr int AXIS_LEFT_X = 0;
 constexpr int AXIS_LEFT_Y = 1;
 constexpr int AXIS_RIGHT_X = 3;
@@ -645,6 +651,14 @@ inline int open_motion_sensor(const std::string & js_name)
 }
 }  // namespace gamepad
 
+namespace ros_drive
+{
+// /cmd_vel and /odom use the ROS directions: x forward, y left, positive turning is
+// counterclockwise. "Forward" is the same direction as on the gamepad.
+constexpr double CMD_VEL_TIMEOUT_S = 0.5;  // no /cmd_vel for this long: stop and balance in place
+constexpr int ODOM_EVERY = 5;              // control loops per /odom message (50 per second)
+}  // namespace ros_drive
+
 class BallbotCombinedNode : public rclcpp::Node
 {
 public:
@@ -680,6 +694,13 @@ public:
     lqr_msg_.data = {0.0, 0.0, 0.0};
     dir_msg_.data = {0, 0, 0};
 
+    cmd_vel_sub_ = create_subscription<geometry_msgs::msg::Twist>(
+      "cmd_vel", 10, [this](const geometry_msgs::msg::Twist & msg) {cmd_vel_callback(msg);});
+    odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("odom", 10);
+    if (declare_parameter<bool>("publish_tf", true)) {
+      tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+    }
+
     encoder_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     lqr_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
 
@@ -698,7 +719,7 @@ public:
     open_log();
 
     imu_thread_ = std::thread(&BallbotCombinedNode::imu_loop, this);
-    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 4");
+    RCLCPP_INFO(get_logger(), "VERSION: PS4 driving 5");
     keyboard_thread_ = std::thread(&BallbotCombinedNode::keyboard_loop, this);
     gamepad_thread_ = std::thread(&BallbotCombinedNode::gamepad_loop, this);
 
@@ -709,9 +730,9 @@ public:
       publish_compat_topics_ ? "true" : "false");
     RCLCPP_INFO(
       get_logger(),
-      "MOTORS OFF. Hold the robot upright on the ball and press SPACE or Options to start.");
+      "MOTORS OFF. Hold the robot upright on the ball and press Options or SPACE to start.");
     RCLCPP_INFO(get_logger(), "Keys: SPACE -> start, q/a -> all gains +/-10%%, x -> exit");
-    RCLCPP_INFO(get_logger(), "PS4: Options -> start, left stick -> drive, right stick -> turn, Circle -> motors off");
+    RCLCPP_INFO(get_logger(), "PS4: Options -> start/stop, left stick -> drive, right stick -> turn, Circle -> motors off");
     lqr_print_status();
   }
 
@@ -1231,7 +1252,103 @@ private:
     return {g.th * s, g.thd * s, g.x * s, g.v * s, g.c * s, g.i * s};
   }
 
-  // Left stick: drive. Right stick: turn. Options: start. Circle: motors off.
+  void cmd_vel_callback(const geometry_msgs::msg::Twist & msg)
+  {
+    double forward = msg.linear.x;
+    double left = msg.linear.y;
+    double turn = msg.angular.z;
+    if (!std::isfinite(forward) || !std::isfinite(left) || !std::isfinite(turn)) {
+      return;
+    }
+    const double speed = std::hypot(forward, left);
+    if (speed > gamepad::DRIVE_SPEED) {
+      forward *= gamepad::DRIVE_SPEED / speed;
+      left *= gamepad::DRIVE_SPEED / speed;
+    }
+    turn = std::clamp(turn, -gamepad::TURN_SPEED, gamepad::TURN_SPEED);
+    std::lock_guard<std::mutex> guard(cmd_vel_lock_);
+    cmd_vel_ = {{forward, left, turn}};
+    cmd_vel_time_ = std::chrono::steady_clock::now();
+  }
+
+  // Wanted speed in the wheel directions {x, y, turn}. The gamepad wins while a stick is pushed.
+  std::array<double, 3> wanted_speed()
+  {
+    const std::array<double, 3> pad{{drive_x_.load(), drive_y_.load(), turn_.load()}};
+    if (std::hypot(pad[0], pad[1]) > 0.005 || std::abs(pad[2]) > 0.01) {
+      return pad;
+    }
+    std::lock_guard<std::mutex> guard(cmd_vel_lock_);
+    const double age = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - cmd_vel_time_).count();
+    if (age > ros_drive::CMD_VEL_TIMEOUT_S) {
+      return {{0.0, 0.0, 0.0}};
+    }
+    // y of the wheel directions points to the right of x, ROS y points to the left.
+    const double angle = front_deg_.load() * M_PI / 180.0;
+    const double forward = cmd_vel_[0];
+    const double right = -cmd_vel_[1];
+    return {{forward * std::cos(angle) - right * std::sin(angle),
+      forward * std::sin(angle) + right * std::cos(angle), cmd_vel_[2]}};
+  }
+
+  // Place and heading since the program started, from the wheels and the gyro. They stand still
+  // while the motors are off, because the wheels may turn in the air then.
+  void update_odometry(
+    const rclcpp::Time & stamp, double x, double y, double vx, double vy, double yaw_rate, double dt)
+  {
+    const double dx = x - odom_last_x_;
+    const double dy = y - odom_last_y_;
+    odom_last_x_ = x;
+    odom_last_y_ = y;
+    const bool on = motors_on_.load();
+    if (on) {
+      const double middle = odom_heading_ + 0.5 * yaw_rate * dt;
+      odom_x_ += std::cos(middle) * dx + std::sin(middle) * dy;
+      odom_y_ += std::sin(middle) * dx - std::cos(middle) * dy;
+      odom_heading_ = std::remainder(odom_heading_ + yaw_rate * dt, 2.0 * M_PI);
+    }
+    if (++odom_counter_ < ros_drive::ODOM_EVERY) {
+      return;
+    }
+    odom_counter_ = 0;
+
+    const double front = front_deg_.load() * M_PI / 180.0;
+    const double heading = odom_heading_ - front;
+    nav_msgs::msg::Odometry odom;
+    odom.header.stamp = stamp;
+    odom.header.frame_id = "odom";
+    odom.child_frame_id = "base_link";
+    odom.pose.pose.position.x = odom_x_;
+    odom.pose.pose.position.y = odom_y_;
+    odom.pose.pose.orientation.z = std::sin(0.5 * heading);
+    odom.pose.pose.orientation.w = std::cos(0.5 * heading);
+    if (on) {
+      odom.twist.twist.linear.x = std::cos(front) * vx + std::sin(front) * vy;
+      odom.twist.twist.linear.y = std::sin(front) * vx - std::cos(front) * vy;
+      odom.twist.twist.angular.z = yaw_rate;
+    }
+    // Rough accuracy; the large values are for directions that are not measured.
+    const std::array<double, 6> pose_variance{{0.01, 0.01, 1e6, 1e6, 1e6, 0.03}};
+    const std::array<double, 6> twist_variance{{0.0025, 0.0025, 1e6, 1e6, 1e6, 0.0025}};
+    for (size_t i = 0; i < 6; ++i) {
+      odom.pose.covariance[7 * i] = pose_variance[i];
+      odom.twist.covariance[7 * i] = twist_variance[i];
+    }
+    odom_pub_->publish(odom);
+
+    if (tf_broadcaster_) {
+      geometry_msgs::msg::TransformStamped transform;
+      transform.header = odom.header;
+      transform.child_frame_id = odom.child_frame_id;
+      transform.transform.translation.x = odom_x_;
+      transform.transform.translation.y = odom_y_;
+      transform.transform.rotation = odom.pose.pose.orientation;
+      tf_broadcaster_->sendTransform(transform);
+    }
+  }
+
+  // Left stick: drive. Right stick: turn. Options: start/stop. Circle: motors off.
   // Triangle: swap the turning direction.
   // D-pad left/right: turn the direction that counts as "forward".
   void gamepad_loop()
@@ -1245,7 +1362,7 @@ private:
         drive_y_.store(0.0);
         turn_.store(0.0);
       };
-    double front_deg = gamepad::FRONT_DEG;
+    auto last_toggle = Clock::now() - std::chrono::seconds(10);
     double turn_sign = gamepad::TURN_SIGN;
 
     while (!keyboard_stop_.load() && rclcpp::ok()) {
@@ -1296,15 +1413,20 @@ private:
           if (type == JS_EVENT_AXIS && event.number < axes.size()) {
             axes[event.number] = event.value / 32767.0;
             if (event.number == gamepad::AXIS_DPAD_X && !initial && event.value != 0) {
-              front_deg += event.value > 0 ? gamepad::FRONT_STEP_DEG : -gamepad::FRONT_STEP_DEG;
-              front_deg = std::remainder(front_deg, 360.0);
+              const double step =
+                event.value > 0 ? gamepad::FRONT_STEP_DEG : -gamepad::FRONT_STEP_DEG;
+              const double front_deg = std::remainder(front_deg_.load() + step, 360.0);
+              front_deg_.store(front_deg);
               RCLCPP_INFO(get_logger(), "GAMEPAD forward direction: %.0f degrees", front_deg);
             }
           } else if (type == JS_EVENT_BUTTON && !initial && event.value != 0) {
             if (event.number == gamepad::BUTTON_CIRCLE) {
               gamepad_stop_request_.store(true);
             } else if (event.number == gamepad::BUTTON_OPTIONS) {
-              start_request_.store(true);
+              if (seconds_since(last_toggle) > gamepad::TOGGLE_PAUSE_S) {
+                last_toggle = Clock::now();
+                toggle_request_.store(true);
+              }
             } else if (event.number == gamepad::BUTTON_TRIANGLE) {
               turn_sign = -turn_sign;
               RCLCPP_INFO(get_logger(), "GAMEPAD turning direction: %.0f", turn_sign);
@@ -1342,7 +1464,7 @@ private:
         const double speed = gamepad::DRIVE_SPEED * strength(push) / std::max(push, 1e-6);
         forward *= speed;
         right *= speed;
-        const double angle = front_deg * M_PI / 180.0;
+        const double angle = front_deg_.load() * M_PI / 180.0;
         drive_x_.store(forward * std::cos(angle) - right * std::sin(angle));
         drive_y_.store(forward * std::sin(angle) + right * std::cos(angle));
       }
@@ -1454,7 +1576,7 @@ private:
   {
     motors_on_.store(false);
     wheel_ref_update({{0.0, 0.0, 0.0}});
-    RCLCPP_WARN(get_logger(), "MOTORS OFF: %s. Press SPACE to start again.", reason);
+    RCLCPP_WARN(get_logger(), "MOTORS OFF: %s. Press Options or SPACE to start again.", reason);
     csv_flush_request_ = true;
     RCLCPP_INFO(get_logger(), "LQR LOG saved: %s", csv_path_.c_str());
   }
@@ -1511,9 +1633,10 @@ private:
     const double tilt = std::max(std::abs(pitch), std::abs(roll));
     const bool imu_ok = imu_age < lqr_control::IMU_TIMEOUT_S;
 
-    // SPACE and Options only start. Circle, x and Ctrl+C stop.
-    const bool start_request = start_request_.exchange(false);
-    if (gamepad_stop_request_.exchange(false)) {
+    // Options starts and stops, SPACE only starts. Circle, x and Ctrl+C stop.
+    const bool toggle_request = toggle_request_.exchange(false);
+    const bool start_request = start_request_.exchange(false) || toggle_request;
+    if (gamepad_stop_request_.exchange(false) || (toggle_request && motors_on_.load())) {
       if (motors_on_.load()) {
         motors_off("stopped from gamepad");
       }
@@ -1556,10 +1679,11 @@ private:
       const double tilt_rate_y = imu_s * pitch_rate + imu_c * roll_rate;
 
       // Bring the driving speed gently to what the gamepad asks for.
-      double ax = (drive_x_.load() - v_ref_x_) / (4.0 * gamepad::DRIVE_SMOOTH_S);
-      double ay = (drive_y_.load() - v_ref_y_) / (4.0 * gamepad::DRIVE_SMOOTH_S);
-      const bool stick_pushed = std::hypot(drive_x_.load(), drive_y_.load()) > 0.005;
-      const double max_accel = stick_pushed ? gamepad::DRIVE_ACCEL : gamepad::STOP_ACCEL;
+      const std::array<double, 3> wanted = wanted_speed();
+      double ax = (wanted[0] - v_ref_x_) / (4.0 * gamepad::DRIVE_SMOOTH_S);
+      double ay = (wanted[1] - v_ref_y_) / (4.0 * gamepad::DRIVE_SMOOTH_S);
+      const bool want_to_drive = std::hypot(wanted[0], wanted[1]) > 0.005;
+      const double max_accel = want_to_drive ? gamepad::DRIVE_ACCEL : gamepad::STOP_ACCEL;
       const double limit = std::min(1.0, max_accel / std::max(std::hypot(ax, ay), 1e-6));
       ax *= limit;
       ay *= limit;
@@ -1582,7 +1706,7 @@ private:
 
       // While driving and stopping the target stays close, so the robot stops where it is and is
       // not pulled back to an old place. When it stands, this place is held.
-      if (stick_pushed) {
+      if (want_to_drive) {
         driving_ = true;
         stop_time_ = 0.0;
       } else if (driving_) {
@@ -1625,7 +1749,7 @@ private:
       // The same extra speed on all wheels turns the robot and does not move it.
       const double turn_change = gamepad::TURN_ACCEL * dt;
       const double drive_part = std::min(1.0, std::hypot(v_ref_x_, v_ref_y_) / gamepad::DRIVE_SPEED);
-      const double turn_goal = turn_.load() * (1.0 - (1.0 - gamepad::TURN_WHILE_DRIVING) * drive_part);
+      const double turn_goal = wanted[2] * (1.0 - (1.0 - gamepad::TURN_WHILE_DRIVING) * drive_part);
       turn_ref_ += std::clamp(turn_goal - turn_ref_, -turn_change, turn_change);
       // Part of the turning goes into the ball, so add speed until the gyro shows turn_ref_.
       if (std::abs(turn_ref_) > 0.01) {
@@ -1640,6 +1764,8 @@ private:
       refs = {{-w3 + w_turn, -w2 + w_turn, -w1 + w_turn}};
       wheel_ref_update(refs);
     }
+
+    update_odometry(now, x, y, vx, vy, yaw_rate, dt);
 
     lqr_msg_.data = {refs[0], refs[1], refs[2]};
     if (publish_compat_topics_ && vel_pub_) {
@@ -1748,6 +1874,8 @@ private:
   std::atomic<double> gain_scale_{1.0};
   std::atomic<bool> motors_on_{false};
   std::atomic<bool> start_request_{false};
+  std::atomic<bool> toggle_request_{false};
+  std::atomic<double> front_deg_{gamepad::FRONT_DEG};
   std::chrono::steady_clock::time_point imu_stamp_{};
   std::ofstream csv_;
   std::string csv_path_;
@@ -1774,6 +1902,18 @@ private:
   double a_ref_y_{0.0};
   double turn_ref_{0.0};
   double turn_extra_{0.0};
+  rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_sub_;
+  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
+  std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+  std::mutex cmd_vel_lock_;
+  std::array<double, 3> cmd_vel_{{0.0, 0.0, 0.0}};  // forward, left, turn
+  std::chrono::steady_clock::time_point cmd_vel_time_{};
+  double odom_x_{0.0};
+  double odom_y_{0.0};
+  double odom_heading_{0.0};
+  double odom_last_x_{0.0};
+  double odom_last_y_{0.0};
+  int odom_counter_{0};
   bool driving_{false};
   double stop_time_{0.0};
   double imu_last_vx_{0.0};  // only used by the IMU loop
